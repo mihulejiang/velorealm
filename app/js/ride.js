@@ -122,6 +122,24 @@ export class Ride {
 
   get avgPower() { return this.moving > 0 ? this.energyJ / this.moving : 0; }
 
+  /** 可序列化的进度快照，用于意外关闭后恢复（不含实时输入） */
+  snapshot() {
+    return {
+      v: 1, routeId: this.route.id, savedAt: Date.now(),
+      rider: this.rider, dist: this.dist, speed: this.speed, moving: this.moving, elapsed: this.elapsed,
+      started: this.started, finished: this.finished, startWall: this.startWall?.toISOString() ?? null,
+      samples: this.samples, nextSampleAt: this.nextSampleAt, segmentTimes: this.segmentTimes, energyJ: this.energyJ,
+    };
+  }
+
+  static restore(route, snap) {
+    if (snap?.v !== 1 || snap.routeId !== route.id) throw new Error('快照与路线不匹配');
+    const ride = new Ride(route, snap.rider);
+    for (const k of ['dist', 'speed', 'moving', 'elapsed', 'started', 'finished', 'samples', 'nextSampleAt', 'segmentTimes', 'energyJ']) ride[k] = snap[k];
+    ride.startWall = snap.startWall ? new Date(snap.startWall) : null;
+    return ride;
+  }
+
   /** 导出 TCX（Strava/Garmin 可导入，含功率扩展） */
   toTcx() {
     const t0 = this.startWall ?? new Date();

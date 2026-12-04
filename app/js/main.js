@@ -3,11 +3,13 @@ import { Route, Ride, trainerGrade } from './ride.js';
 import { RideMap, BASEMAPS, gradeColor } from './map3d.js';
 import { Profile } from './profile.js';
 import { icon } from './icons.js';
+import { saveRide, loadRide, clearRide } from './store.js';
 
 const $ = (id) => document.getElementById(id);
 const ROUTES_BASE = '../routes/';
 const SETTINGS_KEY = 'velorealm.settings';
 const PHYSICS_MS = 100;
+const AUTOSAVE_MS = 5000;
 
 const fmtTime = (s) => {
   s = Math.max(0, Math.floor(s));
@@ -23,6 +25,7 @@ const state = {
   route: null, ride: null, trainer: null, hr: null, paused: false,
   lastDataAt: 0, lastSent: null, lastSentAt: 0, sending: false, cumGain: [],
   lastPhysicsAt: performance.now(), startShown: false, finishShown: false,
+  routeList: [], pendingSnap: null,
 };
 
 // ---------- 图标 ----------
@@ -81,6 +84,9 @@ $('dialog').addEventListener('click', (e) => {
   else if (act === 'sim') $('btnSim').click();
   else if (act === 'export') exportTcx();
   else if (act === 'again') resetRide();
+  else if (act === 'resume') resumeSaved();
+  else if (act === 'discard') discardSaved();
+  else if (act === 'go') togglePause();
 });
 
 // ---------- 地图与剖面 ----------
@@ -133,6 +139,7 @@ $('btnLogClose').onclick = () => $('drawer').classList.remove('open');
 // ---------- 路线 ----------
 async function loadIndex() {
   const list = await (await fetch(`${ROUTES_BASE}index.json`, { cache: 'no-store' })).json();
+  state.routeList = list;
   const sel = $('routeSel');
   sel.innerHTML = list.map((r) => `<option value="${r.id}">${r.name} · ${(r.length_m / 1000).toFixed(1)} km ↑${Math.round(r.gain_m)} m</option>`).join('');
   sel.value = list.some((r) => r.id === settings.routeId) ? settings.routeId : list[0]?.id;
@@ -153,6 +160,7 @@ async function loadRoute(entry) {
 
 function resetRide() {
   if (!state.route) return;
+  if (state.ride?.started) { forget(); keepAwake(false); } // 主动重新开始：丢弃旧存档
   state.ride = new Ride(state.route, { riderKg: settings.riderKg });
   Object.assign(state, { lastSent: null, lastSentAt: 0, paused: false, startShown: false, finishShown: false });
   setIcon($('btnPause').firstElementChild, 'pause');
@@ -255,6 +263,7 @@ setInterval(() => {
     state.startShown = true;
     showDialog(null);
     setCamera(settings.camera);
+    keepAwake(true);
   }
   if (ride.finished && !state.finishShown) { state.finishShown = true; onFinish(); }
   if (state.trainer?.kind === 'sim') state.trainer.speedKmh = ride.speed * 3.6;
@@ -359,6 +368,8 @@ function onFinish() {
     </div>
     <div class="actions"><button class="btn primary" data-act="export"><span data-icon="download"></span>导出 TCX</button><button class="btn" data-act="again"><span data-icon="rotate-ccw"></span>再骑一次</button></div>`);
   log('info', `完成：用时 ${fmtTime(ride.elapsed)}，均功 ${Math.round(ride.avgPower || 0)} W`);
+  persist();
+  keepAwake(false);
 }
 
 function exportTcx() {
@@ -374,6 +385,83 @@ function exportTcx() {
   toast(`已导出 ${a.download}`);
   log('info', `已导出 ${a.download}（${ride.samples.length} 个记录点）`);
 }
+
+// ---------- 意外关闭恢复 ----------
+// 存档和清除排成一个队列：避免清除之后，在途的旧存档又写回来
+let storeQueue = Promise.resolve(), saveErrLogged = false;
+const enqueue = (fn) => { storeQueue = storeQueue.then(fn, fn); return storeQueue; };
+function persist() {
+  const ride = state.ride;
+  if (!ride?.started) return;
+  const snap = ride.snapshot();
+  enqueue(() => saveRide(snap)).catch((e) => { if (!saveErrLogged) { saveErrLogged = true; log('err', `骑行存档失败：${e.message}`); } });
+}
+const forget = () => enqueue(clearRide).catch(() => {});
+setInterval(persist, AUTOSAVE_MS);
+addEventListener('pagehide', persist);
+
+async function boot() {
+  const snap = await loadRide().catch((e) => { log('err', `读取骑行存档失败：${e.message}`); return null; });
+  await loadIndex();
+  const entry = snap?.started && state.routeList.find((r) => r.id === snap.routeId);
+  if (!entry) { if (snap) forget(); return; }
+  state.pendingSnap = snap;
+  const done = snap.finished ? '已完成，尚未导出' : `骑到 ${(snap.dist / 1000).toFixed(2)} km`;
+  showDialog(`<div class="dialog-ic"><span data-icon="rotate-ccw" data-size="22"></span></div>
+    <h2>发现未结束的骑行</h2>
+    <p>${entry.name} · ${done}<br>用时 ${fmtTime(snap.elapsed)} · ${new Date(snap.savedAt).toLocaleString()} 保存</p>
+    <div class="actions"><button class="btn primary" data-act="resume"><span data-icon="play"></span>${snap.finished ? '查看并导出' : '继续这次骑行'}</button><button class="btn" data-act="discard"><span data-icon="x"></span>放弃</button></div>`);
+}
+
+async function resumeSaved() {
+  const snap = state.pendingSnap;
+  state.pendingSnap = null;
+  if (!snap) return;
+  if (state.route?.id !== snap.routeId) {
+    const entry = state.routeList.find((r) => r.id === snap.routeId);
+    settings.routeId = entry.id; saveSettings();
+    $('routeSel').value = entry.id;
+    await loadRoute(entry);
+  }
+  try { state.ride = Ride.restore(state.route, snap); } catch (e) {
+    log('err', `恢复失败：${e.message}`); toast(`恢复失败：${e.message}`, 'err', 5000); return;
+  }
+  Object.assign(state, { startShown: true, finishShown: snap.finished, lastSent: null, lastSentAt: 0 });
+  log('info', `已恢复骑行：${(snap.dist / 1000).toFixed(2)} km，用时 ${fmtTime(snap.elapsed)}`);
+  if (snap.finished) { rideMap.overview(); onFinish(); return; }
+  state.paused = true;
+  setIcon($('btnPause').firstElementChild, 'play');
+  setCamera(settings.camera);
+  keepAwake(true);
+  const linked = !!state.trainer;
+  showDialog(`<div class="dialog-ic"><span data-icon="pause" data-size="22"></span></div><h2>已恢复，暂停中</h2>
+    <p>${linked ? '' : '先连接骑行台（或键盘模拟），再'}按 <kbd>空格</kbd> 或下方按钮继续</p>
+    <div class="actions">${linked ? '' : '<button class="btn" data-act="trainer"><span data-icon="bluetooth"></span>连接骑行台</button><button class="btn" data-act="sim"><span data-icon="keyboard"></span>键盘模拟</button>'}<button class="btn primary" data-act="go"><span data-icon="play"></span>继续</button></div>`);
+}
+
+function discardSaved() {
+  state.pendingSnap = null;
+  forget();
+  state.trainer ? readyDialog(state.trainer.kind === 'sim') : welcomeDialog();
+}
+
+// ---------- 防息屏 ----------
+let wakeLock = null;
+async function keepAwake(on) {
+  try {
+    if (on && !wakeLock && 'wakeLock' in navigator && document.visibilityState === 'visible') {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } else if (!on && wakeLock) {
+      await wakeLock.release();
+      wakeLock = null;
+    }
+  } catch (e) { log('err', `防息屏不可用：${e.message}`); }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') persist();
+  else if (state.ride?.started && !state.ride.finished) keepAwake(true); // 切回页面后浏览器已自动释放，需重新申请
+});
 
 // ---------- 控件与快捷键 ----------
 function setDifficulty(v) {
@@ -417,6 +505,6 @@ addEventListener('keydown', (e) => { // 捕获阶段，避免被地图拦截方�
 
 hydrateIcons();
 setDifficulty(settings.difficulty);
-loadIndex().catch((e) => { log('err', `加载路线失败：${e.message}`); toast(`加载路线失败：${e.message}`, 'err', 6000); });
+boot();
 requestAnimationFrame(frame);
 window.__velorealm = { state, rideMap, profile }; // 调试用

@@ -121,3 +121,27 @@ test('Ride：踩踏才开始、完成、分段计时、1 Hz 记录与 TCX', () =
   assert.match(tcx, /<HeartRateBpm><Value>150<\/Value><\/HeartRateBpm>/);
   assert.equal((tcx.match(/<Trackpoint>/g) || []).length, ride.samples.length);
 });
+
+test('Ride 快照：序列化后恢复，继续骑完结果与不中断一致', () => {
+  const run = (interrupt) => {
+    let ride = new Ride(syntheticRoute(), { riderKg: 65 });
+    ride.setInput({ power: 250, cadence: 90 });
+    for (let i = 0; i < 3000 && !ride.finished; i++) {
+      ride.update(0.1);
+      if (interrupt && i === 1500) {
+        const snap = JSON.parse(JSON.stringify(ride.snapshot())); // 比 IndexedDB 结构化克隆更严格
+        ride = Ride.restore(syntheticRoute(), snap);
+        ride.setInput({ power: 250, cadence: 90 });
+      }
+    }
+    return ride;
+  };
+  const a = run(false), b = run(true);
+  assert.ok(a.finished && b.finished);
+  assert.equal(b.rider.riderKg, 65);
+  assert.ok(Math.abs(a.elapsed - b.elapsed) < 1e-6);
+  assert.equal(a.samples.length, b.samples.length);
+  assert.ok(Math.abs(a.segmentResult('climb').time - b.segmentResult('climb').time) < 1e-6);
+  assert.ok(b.startWall instanceof Date && !Number.isNaN(b.startWall.getTime()));
+  assert.throws(() => Ride.restore(new Route({ ...syntheticRoute().json, id: 'other' }), b.snapshot()), /不匹配/);
+});
