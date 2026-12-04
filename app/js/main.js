@@ -5,6 +5,7 @@ import { Profile } from './profile.js';
 import { icon } from './icons.js';
 import { saveRide, loadRide, clearRide, putHistory, listHistory, historyForRoute, deleteHistory, putRoute, listRoutes, deleteRoute } from './store.js';
 import { buildRouteFromGpx, terrariumSampler } from './route-build.js';
+import { WORKOUTS, findWorkout, timeline, workoutAt } from './workout.js';
 import { historyRecord, bests, Ghost } from './history.js';
 import { rideToFit } from './fit.js';
 
@@ -20,7 +21,7 @@ const fmtTime = (s) => {
   return (h ? `${h}:${String(m).padStart(2, '0')}` : `${m}`) + `:${String(x).padStart(2, '0')}`;
 };
 
-const settings = { difficulty: 50, descent: 100, riderKg: 70, bikeKg: 8, ftp: 200, autoPause: true, ghost: true, laps: {}, routeId: null, basemap: 'satellite', terrain: true, camera: 'chase',
+const settings = { difficulty: 50, descent: 100, riderKg: 70, bikeKg: 8, ftp: 200, autoPause: true, ghost: true, laps: {}, workout: '', routeId: null, basemap: 'satellite', terrain: true, camera: 'chase',
   ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') };
 const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
 
@@ -30,6 +31,7 @@ const state = {
   lastPhysicsAt: performance.now(), startShown: false, finishShown: false,
   routeList: [], pendingSnap: null,
   pb: { best: null, seg: {} }, ghost: null,
+  wk: null, // 进行中的训练：{ workout, tl, startAt（开始时的骑行用时）, index, done }
 };
 
 // ---------- 图标 ----------
@@ -202,6 +204,7 @@ function resetRide() {
   state.ride = new Ride(state.route, riderParams());
   state.ride.autoPause = settings.autoPause;
   Object.assign(state, { lastSent: null, lastSentAt: 0, paused: false, startShown: false, finishShown: false });
+  startWorkout(settings.workout, 0);
   setIcon($('btnPause').firstElementChild, 'pause');
   Object.values(tw).forEach((t) => { t.v = 0; });
   rideMap.setMode('free');
@@ -281,6 +284,17 @@ $('btnSim').onclick = () => connectTrainer('sim');
 function sendGrade(now) {
   const t = state.trainer;
   if (!t || t.state !== 'connected' || state.sending) return;
+  const w = workoutStatus();
+  if (w && !w.done) {
+    // ERG：骑行台锁定目标功率，路线仍按实际功率前进。lastSent 存 'erg:<W>'，重连或切回坡度时置空即可重发
+    const key = `erg:${w.watts}`;
+    if ((key !== state.lastSent && now - state.lastSentAt >= 1000) || now - state.lastSentAt >= 3000) {
+      state.sending = true;
+      state.lastSent = key; state.lastSentAt = now;
+      Promise.resolve(t.setTargetPower(w.watts)).finally(() => { state.sending = false; });
+    }
+    return;
+  }
   const g = trainerGrade(state.ride.position.grade, settings.difficulty / 100, settings.descent / 100);
   if ((g !== state.lastSent && now - state.lastSentAt >= 500) || now - state.lastSentAt >= 3000) {
     state.sending = true;
@@ -349,7 +363,7 @@ function render(d, dt, now) {
   const g = ease('grade', p.grade, dt, 0.35);
   setText('gNow', g.toFixed(1));
   $('gNow').parentElement.style.color = gradeColor(g);
-  setText('gSent', state.lastSent == null ? '--' : state.lastSent.toFixed(1));
+  setText('gSent', typeof state.lastSent === 'number' ? state.lastSent.toFixed(1) : '--');
   setText('gDiff', String(settings.difficulty));
   const gi = Math.min(p.i, state.cumGain.length - 1);
   setText('rKm', ((route.length - d) / 1000).toFixed(2));
@@ -364,7 +378,7 @@ function render(d, dt, now) {
   setText('tPct', String(Math.floor(pct)));
   $('progressBar').style.width = `${pct}%`;
   renderGhost(d);
-  if (now - lastSlow > 400) { renderAhead(d); renderSegment(d); lastSlow = now; }
+  if (now - lastSlow > 400) { renderAhead(d); renderSegment(d); renderWorkout(); lastSlow = now; }
 }
 
 function renderGhost(d) {
@@ -414,6 +428,12 @@ function renderSegment(d) {
 const fmtDelta = (s) => `${s > 0 ? '+' : '−'}${fmtTime(Math.abs(s))}`;
 function onFinish() {
   const ride = state.ride;
+  if (state.wk && !state.wk.done && state.trainer?.state === 'connected') {
+    // 路线骑完而训练未完：退出 ERG，免得骑行台一直锁在目标功率
+    Promise.resolve(state.trainer.setSimulation({ grade: 0, crr: ride.rider.crr, cw: 0.51 })).catch(() => {});
+    state.wk.done = true;
+    log('info', '路线已骑完，训练提前结束，骑行台恢复为平路阻力');
+  }
   const rec = historyRecord(ride, routeKey(), state.route.name);
   // 与此前的最好比（恢复后再次完赛时排除自己）
   const prev = state.pb.best && state.pb.best.id !== rec.id ? state.pb.best : null;
@@ -469,6 +489,7 @@ function persist() {
   const ride = state.ride;
   if (!ride?.started) return;
   const snap = ride.snapshot();
+  if (state.wk) snap.workout = { id: state.wk.workout.id, startAt: state.wk.startAt, done: state.wk.done };
   enqueue(() => saveRide(snap)).catch((e) => { if (!saveErrLogged) { saveErrLogged = true; log('err', `骑行存档失败：${e.message}`); } });
 }
 const forget = () => enqueue(clearRide).catch(() => {});
@@ -505,6 +526,8 @@ async function resumeSaved() {
   try { state.ride = Ride.restore(state.route, snap); state.ride.autoPause = settings.autoPause; } catch (e) {
     log('err', `恢复失败：${e.message}`); toast(`恢复失败：${e.message}`, 'err', 5000); return;
   }
+  settings.workout = snap.workout?.id || ''; saveSettings(); $('workoutSel').value = settings.workout;
+  startWorkout(settings.workout, snap.workout?.startAt || 0, snap.workout?.done);
   Object.assign(state, { startShown: true, finishShown: snap.finished, lastSent: null, lastSentAt: 0 });
   log('info', `已恢复骑行：${(snap.dist / 1000).toFixed(2)} km，用时 ${fmtTime(snap.elapsed)}`);
   if (snap.finished) { rideMap.overview(); onFinish(); return; }
@@ -591,6 +614,71 @@ $('laps').onchange = async (e) => {
   saveSettings();
   await applyRoute();
   toast(n > 1 ? `已设为 ${n} 圈，共 ${(state.route.length / 1000).toFixed(1)} km` : '已设为 1 圈');
+};
+
+// ---------- 结构化训练（ERG） ----------
+function startWorkout(id, startAt, done = false) {
+  const workout = findWorkout(id);
+  state.wk = workout ? { workout, tl: timeline(workout), startAt, index: -1, done } : null;
+  state.lastSent = null; // 立即按新模式重发
+  renderWorkout(true);
+}
+function workoutStatus() {
+  const wk = state.wk, ride = state.ride;
+  if (!wk || !ride || wk.done) return wk ? { done: true } : null;
+  const w = workoutAt(wk.tl, ride.elapsed - wk.startAt, settings.ftp);
+  if (w.done) {
+    wk.done = true;
+    state.lastSent = null;
+    log('info', `训练“${wk.workout.name}”完成，恢复坡度模拟`);
+    toast(`训练完成：${wk.workout.name}，恢复坡度模拟`, 'ok', 5000);
+  } else if (w.index !== wk.index) {
+    if (wk.index >= 0) toast(`${w.step.label} · ${w.watts} W · ${fmtTime(w.step.dur)}`, 'ok', 3500);
+    log('info', `训练第 ${w.index + 1}/${wk.tl.steps.length} 步：${w.step.label} ${w.watts} W（${Math.round(w.pct)}% FTP），${fmtTime(w.step.dur)}`);
+    wk.index = w.index;
+  }
+  return w;
+}
+function renderWorkout(rebuild = false) {
+  const wk = state.wk, box = $('wkBox');
+  box.classList.toggle('show', !!wk);
+  if (!wk) return;
+  if (rebuild || !box.dataset.id || box.dataset.id !== wk.workout.id) {
+    box.dataset.id = wk.workout.id;
+    $('wkName').textContent = wk.workout.name;
+    const max = Math.max(...wk.tl.steps.map((s) => s.pct ?? Math.max(s.from, s.to)));
+    $('wkStrip').innerHTML = wk.tl.steps.map((s) => {
+      const a = s.pct ?? s.from, b = s.pct ?? s.to, zc = powerZone((Math.max(a, b) / 100) * settings.ftp, settings.ftp)?.color ?? '#9ca3af';
+      return `<i style="flex:${s.dur};--a:${(a / max) * 100}%;--b:${(b / max) * 100}%;background:${zc}"></i>`;
+    }).join('') + '<b id="wkCursor"></b>';
+  }
+  const ride = state.ride;
+  const t = ride ? ride.elapsed - wk.startAt : 0;
+  const w = wk.done ? { done: true } : workoutAt(wk.tl, t, settings.ftp);
+  box.classList.toggle('done', !!w.done);
+  $('wkCursor').style.left = `${Math.min(100, (Math.max(0, t) / wk.tl.total) * 100)}%`;
+  if (w.done) {
+    setText('wkLeft', '已完成');
+    setText('wkStep', '坡度模拟');
+    setText('wkTarget', '--');
+    setText('wkNext', '');
+    return;
+  }
+  setText('wkLeft', `剩 ${fmtTime(w.totalLeft)}`);
+  setText('wkStep', `${w.index + 1}/${wk.tl.steps.length} ${w.step.label} · ${fmtTime(w.stepLeft)}`);
+  setText('wkTarget', String(w.watts));
+  setText('wkNext', w.next ? `下一步 ${w.next.label} ${Math.round(((w.next.pct ?? w.next.from) / 100) * settings.ftp)} W` : '最后一步');
+}
+$('workoutSel').innerHTML = '<option value="">不训练（按路线坡度骑）</option>'
+  + WORKOUTS.map((w) => `<option value="${w.id}" title="${w.note}">${w.name}</option>`).join('');
+$('workoutSel').value = findWorkout(settings.workout) ? settings.workout : '';
+$('workoutSel').onchange = (e) => {
+  settings.workout = e.target.value; saveSettings();
+  const ride = state.ride;
+  startWorkout(settings.workout, ride?.started ? ride.elapsed : 0);
+  const wk = state.wk;
+  if (wk) log('info', `已选择训练：${wk.workout.name}（${fmtTime(wk.tl.total)}，FTP ${settings.ftp} W），${ride?.started ? '从现在开始' : '出发后开始'}`);
+  else log('info', '已取消训练，恢复坡度模拟');
 };
 
 // ---------- 导入 GPX ----------

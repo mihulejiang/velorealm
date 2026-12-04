@@ -352,3 +352,29 @@ test('GPX 导入：与 Python 流程结果一致、无高程时取地形、路�
   assert.deepEqual(gaussianSmooth(d.map(() => 5), d).map((v) => Math.round(v * 1e9) / 1e9), d.map(() => 5));
   assert.ok(grades(d.map((x) => x * 0.05), d).every((g) => Math.abs(g - 5) < 1e-9));
 });
+
+test('结构化训练：时间轴、爬升段插值、步进与完成', async () => {
+  const { WORKOUTS, findWorkout, timeline, workoutAt } = await import('../js/workout.js');
+  assert.ok(WORKOUTS.length >= 4);
+  for (const w of WORKOUTS) {
+    const tl = timeline(w);
+    assert.equal(tl.steps[0].start, 0);
+    tl.steps.forEach((s, i) => { assert.ok(s.dur > 0); if (i) assert.equal(s.start, tl.steps[i - 1].end); });
+    assert.equal(tl.total, tl.steps.at(-1).end);
+  }
+  const ss = timeline(findWorkout('sweetspot-3x10'));
+  assert.equal(ss.total, 60 * 60);
+  // 热身 10 分钟 50→75%，5 分钟处 62.5%
+  let w = workoutAt(ss, 300, 200);
+  assert.equal(w.index, 0); assert.equal(w.watts, 125); assert.equal(w.stepLeft, 300);
+  // 第一组甜区
+  w = workoutAt(ss, 600, 200);
+  assert.equal(w.step.label, '甜区'); assert.equal(w.watts, 180); assert.equal(w.next.label, '恢复'); assert.equal(w.totalLeft, 3000);
+  assert.equal(workoutAt(ss, -5, 200).index, 0);
+  // 完成
+  w = workoutAt(ss, 3600, 200);
+  assert.ok(w.done); assert.equal(w.step, null);
+  // FTP 变化即时生效
+  assert.equal(workoutAt(ss, 600, 300).watts, 270);
+  assert.equal(findWorkout('nope'), null);
+});

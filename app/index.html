@@ -53,6 +53,11 @@
         <input id="descent" type="range" min="0" max="100" step="10" value="100">
         <p class="hint">下坡时再乘这个系数；0% 即下坡按平路给阻力</p>
       </div>
+      <div class="field">
+        <div class="field-head"><span>训练计划（ERG）</span></div>
+        <select id="workoutSel" class="select-input"></select>
+        <p class="hint">按 FTP 百分比锁定骑行台功率，路线照常前进；训练结束后恢复坡度模拟</p>
+      </div>
       <div class="field grid2">
         <label class="row"><span>体重</span><span class="num-input"><input id="riderKg" type="number" min="30" max="150" value="70"><em>kg</em></span></label>
         <label class="row"><span>车重</span><span class="num-input"><input id="bikeKg" type="number" min="3" max="30" step="0.5" value="8"><em>kg</em></span></label>
@@ -80,6 +85,12 @@
   <div class="eyebrow">功率</div>
   <div class="hero"><span id="mPower">0</span><span class="unit">W</span><span class="zone" id="mZone" title="功率区间（按 FTP）"></span></div>
   <div class="sub"><span id="mWkg">0.0</span><span class="unit">W/kg</span><span class="sep">·</span><span class="unit">均</span><span id="mAvgP">0</span><span class="unit">W</span></div>
+  <div class="workout" id="wkBox">
+    <div class="wk-head"><span class="eyebrow"><span data-icon="dumbbell" data-size="12"></span><span id="wkName"></span></span><span class="eyebrow" id="wkLeft"></span></div>
+    <div class="wk-main"><span class="wk-target"><b id="wkTarget">--</b><em>W 目标</em></span><span class="wk-step" id="wkStep"></span></div>
+    <div class="wk-strip" id="wkStrip"></div>
+    <div class="wk-next" id="wkNext"></div>
+  </div>
   <div class="kpis">
     <div class="kpi"><span class="eyebrow"><i class="swatch cad"></i>踏频</span><span><b id="mCad">0</b><em>rpm</em></span></div>
     <div class="kpi"><span class="eyebrow"><i class="swatch hr"></i>心率</span><span><b id="mHr">--</b><em>bpm</em></span></div>
