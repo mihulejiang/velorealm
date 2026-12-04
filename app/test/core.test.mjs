@@ -239,3 +239,48 @@ test('自动暂停：停踩滑行到几乎静止后停表，再踩恢复；关�
   const b = run(false);
   assert.ok(Math.abs(b.mid.elapsed - 150) < 0.5, '关闭自动暂停则一直计时');
 });
+
+test('历史：记录、个人最好与幽灵骑手插值', async () => {
+  const { historyRecord, bests, Ghost } = await import('../js/history.js');
+  const ride = (watts) => {
+    const r = new Ride(syntheticRoute());
+    r.setInput({ power: watts });
+    let g = 0;
+    while (!r.finished && g++ < 100000) r.update(0.1);
+    r.startWall = new Date(Date.UTC(2026, 11, 4, 8, watts % 60));
+    return r;
+  };
+  const slow = historyRecord(ride(180), 't', '测试'), fast = historyRecord(ride(260), 't', '测试');
+  assert.equal(slow.id, `t|${slow.startWall}`);
+  assert.ok(slow.segments.climb > fast.segments.climb);
+  assert.ok(Math.abs(fast.gain - 50) <= 1);
+  const b = bests([slow, fast]);
+  assert.equal(b.best, fast);
+  assert.equal(b.seg.climb, fast.segments.climb);
+  assert.equal(bests([]).best, null);
+
+  const g = new Ghost(fast.samples);
+  assert.equal(g.distAt(0), fast.samples[0].d);
+  assert.equal(g.distAt(1e9), fast.samples.at(-1).d);
+  const mid = fast.samples[100];
+  assert.ok(Math.abs(g.distAt(mid.t) - mid.d) < 1e-9);
+  assert.ok(Math.abs(g.timeAt(mid.d) - mid.t) < 1e-6);
+  // 慢的那次在同一距离用时更多 → 相对快的幽灵落后（正数）
+  const s100 = slow.samples[100];
+  assert.ok(g.gap(s100.d, s100.t) > 0);
+  assert.ok(new Ghost(slow.samples).gap(mid.d, mid.t) < 0);
+});
+
+test('历史记录可还原为可导出的骑行（FIT 与 TCX）', async () => {
+  const { historyRecord } = await import('../js/history.js');
+  const r = new Ride(syntheticRoute());
+  r.setInput({ power: 220 });
+  let g = 0;
+  while (!r.finished && g++ < 100000) r.update(0.1);
+  const rec = JSON.parse(JSON.stringify(historyRecord(r, 't', '测试'))); // 模拟存取
+  const { avgPower, ...fields } = rec;
+  const back = Object.assign(Object.create(Ride.prototype), fields, { startWall: new Date(rec.startWall), route: { name: rec.routeName, segments: [] } });
+  assert.ok(Math.abs(back.avgPower - 220) < 1);
+  assert.equal(rideToFit(back).length, rideToFit(r).length);
+  assert.match(back.toTcx(), /<ns3:Watts>220<\/ns3:Watts>/);
+});

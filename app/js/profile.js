@@ -24,6 +24,10 @@ export class Profile {
     this.dirty = true;
   }
 
+  setGhost(d) {
+    if (d == null ? this.ghost != null : Math.abs(d - (this.ghost ?? -1e9)) > 0.5) { this.ghost = d; this.dirty = true; }
+  }
+
   setDist(d) {
     if (Math.abs(d - this.dist) > 0.5) { this.dist = d; this.dirty = true; }
   }
@@ -89,6 +93,13 @@ export class Profile {
       c.strokeStyle = 'rgba(93,202,165,.7)'; c.setLineDash([3, 3]);
       [s.start_m, s.end_m].forEach((m) => { c.beginPath(); c.moveTo(Math.round(X(m)) + 0.5, pad.t); c.lineTo(Math.round(X(m)) + 0.5, base); c.stroke(); });
       c.setLineDash([]);
+    }
+
+    // 幽灵骑手（个人最好）
+    if (this.ghost != null) {
+      const gx = X(this.ghost), gy = Y(r.at(this.ghost).ele);
+      c.fillStyle = 'rgba(241,239,232,.55)'; c.strokeStyle = 'rgba(17,19,17,.7)'; c.lineWidth = 1.5;
+      c.beginPath(); c.arc(gx, gy, 4, 0, Math.PI * 2); c.fill(); c.stroke();
     }
 
     // 骑手

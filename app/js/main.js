@@ -3,7 +3,8 @@ import { Route, Ride, trainerGrade, powerZone } from './ride.js';
 import { RideMap, BASEMAPS, gradeColor } from './map3d.js';
 import { Profile } from './profile.js';
 import { icon } from './icons.js';
-import { saveRide, loadRide, clearRide } from './store.js';
+import { saveRide, loadRide, clearRide, putHistory, listHistory, historyForRoute, deleteHistory } from './store.js';
+import { historyRecord, bests, Ghost } from './history.js';
 import { rideToFit } from './fit.js';
 
 const $ = (id) => document.getElementById(id);
@@ -18,7 +19,7 @@ const fmtTime = (s) => {
   return (h ? `${h}:${String(m).padStart(2, '0')}` : `${m}`) + `:${String(x).padStart(2, '0')}`;
 };
 
-const settings = { difficulty: 50, descent: 100, riderKg: 70, bikeKg: 8, ftp: 200, autoPause: true, routeId: null, basemap: 'satellite', terrain: true, camera: 'chase',
+const settings = { difficulty: 50, descent: 100, riderKg: 70, bikeKg: 8, ftp: 200, autoPause: true, ghost: true, routeId: null, basemap: 'satellite', terrain: true, camera: 'chase',
   ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') };
 const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
 
@@ -27,6 +28,7 @@ const state = {
   lastDataAt: 0, lastSent: null, lastSentAt: 0, sending: false, cumGain: [],
   lastPhysicsAt: performance.now(), startShown: false, finishShown: false,
   routeList: [], pendingSnap: null,
+  pb: { best: null, seg: {} }, ghost: null,
 };
 
 // ---------- 图标 ----------
@@ -135,7 +137,7 @@ function closeMenus() { document.querySelectorAll('.menu.open').forEach((m) => m
   });
 });
 document.addEventListener('click', (e) => { if (!e.target.closest('.menu')) closeMenus(); });
-$('btnLog').onclick = () => { closeMenus(); $('drawer').classList.add('open'); };
+$('btnLog').onclick = () => { closeMenus(); $('historyDrawer').classList.remove('open'); $('drawer').classList.add('open'); };
 $('btnLogClose').onclick = () => $('drawer').classList.remove('open');
 
 // ---------- 路线 ----------
@@ -158,6 +160,17 @@ async function loadRoute(entry) {
   profile.setRoute(state.route);
   await rideMap.setRoute(state.route);
   resetRide();
+  await loadBests();
+}
+
+const routeKey = () => state.route.id;
+async function loadBests() {
+  const key = routeKey();
+  const recs = await historyForRoute(key).catch((e) => { log('err', `读取骑行记录失败：${e.message}`); return []; });
+  if (routeKey() !== key) return; // 期间已切换路线
+  state.pb = bests(recs);
+  state.ghost = settings.ghost && state.pb.best ? new Ghost(state.pb.best.samples) : null;
+  if (state.pb.best) log('info', `个人最好 ${fmtTime(state.pb.best.elapsed)}（${new Date(state.pb.best.startWall).toLocaleDateString()}）${state.ghost ? '，幽灵骑手已就位' : ''}`);
 }
 
 function resetRide() {
@@ -327,7 +340,20 @@ function render(d, dt, now) {
   const pct = (d / route.length) * 100;
   setText('tPct', String(Math.floor(pct)));
   $('progressBar').style.width = `${pct}%`;
+  renderGhost(d);
   if (now - lastSlow > 400) { renderAhead(d); renderSegment(d); lastSlow = now; }
+}
+
+function renderGhost(d) {
+  const ride = state.ride, g = state.ghost;
+  const on = !!g && ride.started && !ride.finished;
+  rideMap.setGhost(on ? Math.min(state.route.length, g.distAt(ride.elapsed)) : null);
+  profile.setGhost(on ? Math.min(state.route.length, g.distAt(ride.elapsed)) : null);
+  $('ghostRow').classList.toggle('show', on);
+  if (!on) return;
+  const gap = g.gap(d, ride.elapsed); // 正数落后
+  setText('ghostGap', `${gap > 0 ? '+' : '−'}${fmtTime(Math.abs(gap))}`);
+  $('ghostGap').className = gap > 0.5 ? 'behind' : gap < -0.5 ? 'ahead' : '';
 }
 
 function renderAhead(d) {
@@ -361,14 +387,26 @@ function renderSegment(d) {
   pill.classList.add('show');
 }
 
+const fmtDelta = (s) => `${s > 0 ? '+' : '−'}${fmtTime(Math.abs(s))}`;
 function onFinish() {
   const ride = state.ride;
+  const rec = historyRecord(ride, routeKey(), state.route.name);
+  // 与此前的最好比（恢复后再次完赛时排除自己）
+  const prev = state.pb.best && state.pb.best.id !== rec.id ? state.pb.best : null;
+  const prevSeg = state.pb.seg;
   const segs = state.route.segments.filter((s) => s.timed).map((s) => {
     const r = ride.segmentResult(s.id);
-    return r?.done ? `<div class="wide"><span class="eyebrow">${s.name || s.id}</span><b>${fmtTime(r.time)}</b></div>` : '';
+    if (!r?.done) return '';
+    const pbT = state.pb.best?.id === rec.id ? null : prevSeg[s.id];
+    const cmp = pbT == null ? '' : r.time < pbT ? ' <span class="pb">个人最好！</span>' : ` <em>${fmtDelta(r.time - pbT)}</em>`;
+    return `<div class="wide"><span class="eyebrow">${s.name || s.id}</span><b>${fmtTime(r.time)}${cmp}</b></div>`;
   }).join('');
-  showDialog(`<div class="dialog-ic"><span data-icon="flag" data-size="22"></span></div>
-    <h2>完成 ${state.route.name}</h2><p>${new Date().toLocaleString()}</p>
+  const verdict = !prev ? '第一次完成这条路线' : ride.elapsed < prev.elapsed
+    ? `<span class="pb">新的个人最好！</span>比之前快 ${fmtTime(prev.elapsed - ride.elapsed)}`
+    : `比个人最好慢 ${fmtTime(ride.elapsed - prev.elapsed)}`;
+  putHistory(rec).then(loadBests).catch((e) => { log('err', `保存骑行记录失败：${e.message}`); toast(`保存骑行记录失败：${e.message}`, 'err', 5000); });
+  showDialog(`<div class="dialog-ic"><span data-icon="${prev && ride.elapsed < prev.elapsed ? 'trophy' : 'flag'}" data-size="22"></span></div>
+    <h2>完成 ${state.route.name}</h2><p>${verdict}<br>${new Date().toLocaleString()}</p>
     <div class="stats">
       <div><span class="eyebrow">用时</span><b>${fmtTime(ride.elapsed)}</b></div>
       <div><span class="eyebrow">均功</span><b>${Math.round(ride.avgPower || 0)}<em>W</em></b></div>
@@ -381,8 +419,7 @@ function onFinish() {
   keepAwake(false);
 }
 
-function exportRide(kind) {
-  const ride = state.ride;
+function exportRide(kind, ride = state.ride, routeId = state.route.id) {
   if (!ride?.samples.length) { toast('还没有骑行数据', 'warn'); return; }
   let blob;
   try {
@@ -393,7 +430,7 @@ function exportRide(kind) {
   const a = document.createElement('a');
   const stamp = new Date(ride.startWall ?? Date.now()).toISOString().slice(0, 16).replace(/[-:T]/g, '');
   a.href = URL.createObjectURL(blob);
-  a.download = `velorealm-${state.route.id}-${stamp}.${kind}`;
+  a.download = `velorealm-${routeId.replace(/[^\w@-]/g, '_')}-${stamp}.${kind}`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
   toast(`已导出 ${a.download}`);
@@ -517,6 +554,44 @@ function setDescent(v) {
   saveSettings();
 }
 $('descent').oninput = (e) => setDescent(Number(e.target.value));
+$('ghostOn').checked = settings.ghost;
+$('ghostOn').onchange = (e) => { settings.ghost = e.target.checked; saveSettings(); loadBests(); };
+
+// ---------- 骑行记录 ----------
+/** 历史记录还原成可导出的骑行对象（toTcx / rideToFit 需要的字段） */
+function recordAsRide(rec) {
+  const { avgPower, ...fields } = rec; // avgPower 在 Ride 上是只读 getter，由 energyJ / moving 算出
+  return Object.assign(Object.create(Ride.prototype), fields, { startWall: new Date(rec.startWall), route: { name: rec.routeName, segments: [] } });
+}
+async function renderHistory() {
+  const box = $('historyList');
+  const recs = (await listHistory().catch((e) => { log('err', `读取骑行记录失败：${e.message}`); return []; }))
+    .sort((a, b) => b.startWall.localeCompare(a.startWall));
+  const bestId = {};
+  for (const r of recs) if (!bestId[r.routeId] || r.elapsed < bestId[r.routeId].elapsed) bestId[r.routeId] = r;
+  box.innerHTML = recs.length ? recs.map((r) => `<div class="h-item" data-id="${encodeURIComponent(r.id)}">
+      <div class="h-title">${bestId[r.routeId] === r ? '<span class="h-pb" title="个人最好"><span data-icon="trophy" data-size="14"></span></span>' : ''}${r.routeName}</div>
+      <div class="h-acts"><button class="icon-btn" data-h="fit" title="导出 FIT">FIT</button><button class="icon-btn" data-h="tcx" title="导出 TCX">TCX</button><button class="icon-btn" data-h="del" title="删除这条记录"><span data-icon="trash" data-size="14"></span></button></div>
+      <div class="h-meta">${new Date(r.startWall).toLocaleString()} · ${fmtTime(r.elapsed)} · ${(r.dist / 1000).toFixed(2)} km · 均功 ${Math.round(r.avgPower || 0)} W · 爬升 ${Math.round(r.gain)} m</div>
+    </div>`).join('') : '<div class="empty">还没有完成过的骑行。骑完一条路线后会自动保存在这里（只存在本机浏览器）。</div>';
+  hydrateIcons(box);
+  box.onclick = async (e) => {
+    const btn = e.target.closest('[data-h]');
+    if (!btn) return;
+    const id = decodeURIComponent(btn.closest('.h-item').dataset.id);
+    const rec = recs.find((r) => r.id === id);
+    if (btn.dataset.h === 'del') {
+      if (!confirm(`删除 ${rec.routeName}（${new Date(rec.startWall).toLocaleString()}）这条记录？删除后无法恢复。`)) return;
+      await deleteHistory(id);
+      log('info', `已删除骑行记录：${rec.routeName} ${rec.startWall}`);
+      renderHistory();
+      if (state.route && rec.routeId === routeKey()) loadBests();
+    } else exportRide(btn.dataset.h, recordAsRide(rec), rec.routeId);
+  };
+}
+$('btnHistory').onclick = () => { closeMenus(); $('drawer').classList.remove('open'); renderHistory(); $('historyDrawer').classList.add('open'); };
+$('btnHistoryClose').onclick = () => $('historyDrawer').classList.remove('open');
+
 $('autoPause').checked = settings.autoPause;
 $('autoPause').onchange = (e) => { settings.autoPause = e.target.checked; saveSettings(); if (state.ride) state.ride.autoPause = settings.autoPause; };
 addEventListener('keydown', (e) => { // 捕获阶段，避免被地图拦截方向键
@@ -528,7 +603,7 @@ addEventListener('keydown', (e) => { // 捕获阶段，避免被地图拦截方�
   else if (e.key === ' ') { togglePause(); e.preventDefault(); }
   else if (e.key === '-') setDifficulty(settings.difficulty - 10);
   else if (e.key === '=') setDifficulty(settings.difficulty + 10);
-  else if (e.key === 'Escape') { closeMenus(); $('drawer').classList.remove('open'); }
+  else if (e.key === 'Escape') { closeMenus(); $('drawer').classList.remove('open'); $('historyDrawer').classList.remove('open'); }
 }, true);
 
 hydrateIcons();

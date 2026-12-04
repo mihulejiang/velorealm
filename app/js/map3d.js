@@ -97,6 +97,22 @@ export class RideMap extends EventTarget {
     el.className = 'rider-marker';
     el.innerHTML = '<span class="pulse"></span><span class="dot"></span>';
     this.marker = new maplibregl.Marker({ element: el, pitchAlignment: 'map', rotationAlignment: 'map' });
+    const gel = document.createElement('div');
+    gel.className = 'ghost-marker';
+    gel.title = '幽灵骑手：个人最好';
+    this.ghostMarker = new maplibregl.Marker({ element: gel, pitchAlignment: 'map', rotationAlignment: 'map' });
+    this.ghostShown = false;
+  }
+
+  /** 幽灵骑手位置；null 隐藏 */
+  setGhost(dist) {
+    if (dist == null || !this.route) {
+      if (this.ghostShown) { this.ghostMarker.remove(); this.ghostShown = false; }
+      return;
+    }
+    const p = this.route.at(dist);
+    this.ghostMarker.setLngLat([p.lon, p.lat]);
+    if (!this.ghostShown) { this.ghostMarker.addTo(this.map); this.ghostShown = true; }
   }
 
   setMode(mode, byUser = false) {

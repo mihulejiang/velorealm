@@ -35,6 +35,7 @@
     <button data-mode="free" title="自由浏览（拖动地图时自动切换）"><span data-icon="map"></span><span class="lbl">自由</span></button>
   </div>
   <button class="icon-btn" id="btn3d" title="3D 地形"><span data-icon="mountain"></span></button>
+  <button class="icon-btn" id="btnHistory" title="骑行记录"><span data-icon="history"></span></button>
   <div class="menu-wrap">
     <button class="icon-btn" id="btnBasemap" title="底图"><span data-icon="layers"></span></button>
     <div class="menu glass" id="basemapMenu" role="menu"></div>
@@ -57,6 +58,7 @@
         <label class="row"><span>车重</span><span class="num-input"><input id="bikeKg" type="number" min="3" max="30" step="0.5" value="8"><em>kg</em></span></label>
         <label class="row"><span>FTP</span><span class="num-input"><input id="ftp" type="number" min="50" max="600" value="200"><em>W</em></span></label>
         <label class="row"><span>自动暂停（停踩且停下时停表）</span><input id="autoPause" type="checkbox" checked></label>
+        <label class="row"><span>幽灵骑手（个人最好）</span><input id="ghostOn" type="checkbox" checked></label>
       </div>
       <button class="menu-item" id="btnLog"><span data-icon="terminal"></span>设备日志</button>
     </div>
@@ -94,6 +96,7 @@
   <div class="remain">
     <div><span class="eyebrow">剩余</span><span><b id="rKm">0.00</b><em>km</em></span></div>
     <div><span class="eyebrow">剩余爬升</span><span><b id="rUp">0</b><em>m</em></span></div>
+    <div class="ghost-row" id="ghostRow" title="与个人最好同一位置的用时差"><span class="eyebrow"><span data-icon="ghost" data-size="12"></span>对比最好</span><span><b id="ghostGap">--</b></span></div>
   </div>
 </section>
 
@@ -126,6 +129,12 @@
 <aside class="drawer glass" id="drawer">
   <div class="drawer-head"><span><span data-icon="terminal"></span>设备日志</span><button class="icon-btn" id="btnLogClose" title="关闭"><span data-icon="x"></span></button></div>
   <div class="log" id="log"></div>
+</aside>
+
+<!-- 骑行记录抽屉 -->
+<aside class="drawer glass" id="historyDrawer">
+  <div class="drawer-head"><span><span data-icon="history"></span>骑行记录</span><button class="icon-btn" id="btnHistoryClose" title="关闭"><span data-icon="x"></span></button></div>
+  <div class="history" id="historyList"></div>
 </aside>
 
 <div class="toasts" id="toasts"></div>
