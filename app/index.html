@@ -9,12 +9,19 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<!-- 液态玻璃折射滤镜（对标 VeloTrace LiquidGlassDefs；仅 Chromium 生效） -->
+<svg style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true" focusable="false">
+  <filter id="liquid-lens" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
+    <feImage id="liquidMap" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="map"/>
+    <feDisplacementMap in="SourceGraphic" in2="map" scale="30" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+</svg>
 <div id="map"></div>
 <div class="vignette"></div>
 
 <!-- 顶部左：品牌、路线、设备 -->
-<header class="toolbar left glass">
-  <span class="brand"><span class="logo"></span>VeloRealm</span>
+<header class="toolbar left glass glass-liquid">
+  <span class="brand"><span class="logo"><span data-icon="mountain" data-size="13"></span></span>VeloRealm</span>
   <span class="divider"></span>
   <label class="select-pill" title="选择路线">
     <span data-icon="flag"></span>
@@ -28,7 +35,7 @@
 </header>
 
 <!-- 顶部右：地图与设置 -->
-<nav class="toolbar right glass">
+<nav class="toolbar right glass glass-liquid">
   <div class="segmented" id="camModes" role="radiogroup" aria-label="镜头">
     <button data-mode="chase" title="跟随骑手（3D 追尾）"><span data-icon="video"></span><span class="lbl">跟随</span></button>
     <button data-mode="overhead" title="俯视跟随，北朝上"><span data-icon="compass"></span><span class="lbl">俯视</span></button>
@@ -38,11 +45,11 @@
   <button class="icon-btn" id="btnHistory" title="骑行记录"><span data-icon="history"></span></button>
   <div class="menu-wrap">
     <button class="icon-btn" id="btnBasemap" title="底图"><span data-icon="layers"></span></button>
-    <div class="menu glass" id="basemapMenu" role="menu"></div>
+    <div class="menu" id="basemapMenu" role="menu"></div>
   </div>
   <div class="menu-wrap">
     <button class="icon-btn" id="btnSettings" title="骑行设置"><span data-icon="settings-2"></span></button>
-    <div class="menu glass settings" id="settingsMenu">
+    <div class="menu settings" id="settingsMenu">
       <div class="field">
         <div class="field-head"><span>骑行台难度</span><b id="diffVal">50%</b></div>
         <input id="difficulty" type="range" min="0" max="100" step="10" value="50">
@@ -75,7 +82,7 @@
 </nav>
 
 <!-- 计时段 -->
-<div class="segment-pill glass" id="segPill">
+<div class="segment-pill glass glass-liquid" id="segPill">
   <span data-icon="timer" class="seg-ic"></span>
   <div><div class="eyebrow" id="segName"></div><div class="seg-main" id="segMain"></div></div>
 </div>
@@ -137,7 +144,7 @@
 
 <!-- 居中提示 / 完赛 -->
 <div class="overlay" id="overlay">
-  <div class="dialog glass" id="dialog"></div>
+  <div class="dialog" id="dialog"></div>
 </div>
 
 <!-- 设备日志抽屉 -->

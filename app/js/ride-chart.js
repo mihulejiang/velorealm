@@ -3,7 +3,7 @@ import { powerZone } from './ride.js';
 
 const LANES = [
   { key: 'power', label: '功率', unit: 'W', color: '#5dcaa5', smooth: 10 },
-  { key: 'hr', label: '心率', unit: 'bpm', color: '#ef4444', smooth: 3 },
+  { key: 'hr', label: '心率', unit: 'bpm', color: '#e24b4a', smooth: 3 },
   { key: 'speed', label: '速度', unit: 'km/h', color: '#378add', smooth: 3, scale: 3.6 },
 ];
 
@@ -67,8 +67,11 @@ export function drawRideChart(canvas, samples, ftp) {
         l.v.forEach((x, i) => { if (x == null) { pen = false; return; } pen ? c.lineTo(X(i), Y(x)) : c.moveTo(X(i), Y(x)); pen = true; });
         c.stroke();
       }
-      c.fillStyle = 'rgba(208,206,198,.75)';
-      c.fillText(`${l.label} 最高 ${Math.round(l.max)} ${l.unit}`, pad.l + 4, top + 11);
+      const label = `${l.label} 最高 ${Math.round(l.max)} ${l.unit}`;
+      c.fillStyle = 'rgba(35,35,32,.82)'; // 标签垫底，避免压在曲线上看不清
+      c.fillRect(pad.l, top, c.measureText(label).width + 10, 16);
+      c.fillStyle = 'rgba(208,206,198,.9)';
+      c.fillText(label, pad.l + 5, top + 11);
     });
     // 时间轴
     c.fillStyle = 'rgba(208,206,198,.55)';

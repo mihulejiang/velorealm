@@ -36,6 +36,21 @@ const state = {
   wk: null, // 进行中的训练：{ workout, tl, startAt（开始时的骑行用时）, index, done }
 };
 
+// ---------- 液态玻璃（移植自 VeloTrace components/ui/glass/liquidGlass.ts） ----------
+// 位移贴图：只在边缘一圈折射背景，中间文字区不变形；只有 Chromium 能在 backdrop-filter 里渲染 SVG 滤镜
+const LIQUID_MAP_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none"><defs>
+<linearGradient id="h" x1="0" x2="1" y1="0" y2="0"><stop offset="0" stop-color="rgb(255,0,0)"/><stop offset="0.03" stop-color="rgb(208,0,0)"/><stop offset="0.07" stop-color="rgb(128,0,0)"/><stop offset="0.93" stop-color="rgb(128,0,0)"/><stop offset="0.97" stop-color="rgb(48,0,0)"/><stop offset="1" stop-color="rgb(0,0,0)"/></linearGradient>
+<linearGradient id="v" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="rgb(0,255,0)"/><stop offset="0.12" stop-color="rgb(0,208,0)"/><stop offset="0.28" stop-color="rgb(0,128,0)"/><stop offset="0.72" stop-color="rgb(0,128,0)"/><stop offset="0.88" stop-color="rgb(0,48,0)"/><stop offset="1" stop-color="rgb(0,0,0)"/></linearGradient>
+</defs><rect width="100" height="100" fill="url(#h)"/><rect width="100" height="100" fill="url(#v)" style="mix-blend-mode:screen"/></svg>`;
+(function enableLiquidGlass() {
+  $('liquidMap').setAttribute('href', `data:image/svg+xml,${encodeURIComponent(LIQUID_MAP_SVG)}`);
+  const brands = navigator.userAgentData?.brands?.map((b) => b.brand) ?? [];
+  const on = !matchMedia('(prefers-reduced-transparency: reduce)').matches
+    && CSS.supports('backdrop-filter', 'url(#liquid-lens)')
+    && brands.some((b) => /Chromium|Google Chrome|Microsoft Edge/i.test(b));
+  document.documentElement.classList.toggle('liquid-glass', on);
+})();
+
 // ---------- 图标 ----------
 function hydrateIcons(root = document) {
   root.querySelectorAll('[data-icon]').forEach((el) => {
