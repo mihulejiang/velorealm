@@ -1,0 +1,90 @@
+{
+  "id": "miaofengshan",
+  "name": "妙峰山爬坡",
+  "region": "北京市门头沟区",
+  "type": "climb",
+  "description": "金顶妙峰山牌坊起步，沿妙峰山路（三级公路）经涧沟村爬到娘娘庙（惠济祠）下方停车场。前约 7 km 缓坡，中段最陡，北京经典长爬坡。",
+  "geometry": {
+    "file": "geometry.geojson",
+    "generator": "BRouter https://brouter.de , profile=car-fast, 2026-12-03（fastbike 会走约 16 km 的步道捷径，弃用）",
+    "waypoints": [
+      {
+        "name": "金顶妙峰山牌坊",
+        "lat": 39.9887712,
+        "lon": 116.0478791,
+        "source": "OSM way 1195021395（man_made=ceremonial_gate）"
+      },
+      {
+        "name": "娘娘庙（惠济祠）",
+        "lat": 40.0662188,
+        "lon": 116.0257647,
+        "source": "Nominatim"
+      }
+    ],
+    "manual_edits": []
+  },
+  "segments": [
+    {
+      "id": "climb",
+      "name": "妙峰山全程爬坡（牌坊→娘娘庙）",
+      "from": "start",
+      "to": "end",
+      "timed": true
+    }
+  ],
+  "benchmarks": [
+    {
+      "segment": "climb",
+      "length_km": 21.0,
+      "gain_m": 880,
+      "avg_grade": 4.2,
+      "note": "牌楼约 170 m 到山顶约 1050 m；分段：牌楼→小桥 7 km 2.29%，小桥→涧沟村口 8 km 5.63%，涧沟→停车场 6 km 4.5%",
+      "source": "骑部落",
+      "url": "https://www.qibuluo.com/qa/10306.html"
+    },
+    {
+      "segment": "climb",
+      "length_km": 19.4,
+      "gain_m": 921,
+      "avg_grade": 4.59,
+      "source": "野途网",
+      "url": "https://www.wildto.com/news/45063.html"
+    },
+    {
+      "segment": "climb",
+      "length_km": 19.8,
+      "gain_m": 933,
+      "source": "什么值得买（检索摘要）",
+      "url": "https://post.smzdm.com/p/a6lnmqwz/"
+    },
+    {
+      "segment": "climb",
+      "length_km": 20.0,
+      "gain_m": 818,
+      "avg_grade": 5.0,
+      "note": "最大坡度约 10%",
+      "source": "搜狐",
+      "url": "https://www.sohu.com/a/158842974_490654"
+    },
+    {
+      "segment": "climb",
+      "length_km": 20.0,
+      "gain_m": 850,
+      "note": "前 7 公里只爬升 100 多米（检索摘要）",
+      "source": "新浪",
+      "url": "https://k.sina.com.cn/article_6891659243_19ac65feb00100oh62.html"
+    }
+  ],
+  "attribution": [
+    "© OpenStreetMap contributors (ODbL)",
+    "Elevation: Mapzen/AWS Terrain Tiles (Terrarium), SRTM via BRouter",
+    "Elevation calibration: OpenStreetMap public GPS trace 5618027 (derived relative profile)"
+  ],
+  "elevation_references": [
+    {
+      "file": "ref/climb-osm5618027.json",
+      "smooth_sigma_m": 20,
+      "note": "全程 0–19900 m 用实骑相对海拔（上行 4400 s、下行 2717 s 平均）；最后约 80 m 用 DEM 平移"
+    }
+  ]
+}

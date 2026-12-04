@@ -1,0 +1,31 @@
+{
+  "id": "shisanling",
+  "name": "十三陵水库环湖",
+  "region": "北京市昌平区",
+  "type": "loop",
+  "description": "水库东路起步顺时针绕十三陵水库一圈：西北岸水库西路、南岸大坝、东岸水库北路回到起点。小起伏路面，适合热身和节奏骑。",
+  "geometry": {
+    "file": "geometry.geojson",
+    "generator": "BRouter https://brouter.de , profile=fastbike, 2026-12-03",
+    "waypoints": [
+      {"name": "水库东路（起终点）", "lat": 40.2721296, "lon": 116.2491982, "source": "OSM way 42652730 中点"},
+      {"name": "水库西路（西北岸）", "lat": 40.2608222, "lon": 116.2352115, "source": "OSM way 252713032 中点"},
+      {"name": "水库西路（南岸）", "lat": 40.2530385, "lon": 116.2489965, "source": "OSM way 252713033 中点"},
+      {"name": "水库北路（东岸）", "lat": 40.2522505, "lon": 116.26893, "source": "OSM way 157863261 中点"}
+    ],
+    "manual_edits": ["途经点改用环湖道路的中点：用道路中心点作途经点会产生 6 处折返支线；改到环湖路中点仍有 1 处，最终改用水库西路"]
+  },
+  "segments": [
+    {"id": "lap", "name": "环湖一圈", "from": "start", "to": "end", "timed": true}
+  ],
+  "benchmarks": [
+    {"segment": "lap", "length_km": 12.98, "note": "“环十三陵水库骑行路线”，起点水库东路；获评 2024 中国骑行地图百条精品骑行路线", "source": "北京日报", "url": "https://xinwen.bjd.com.cn/content/s673c9d1bd5de2322cbf93f2b.html"},
+    {"segment": "lap", "length_km": 10, "note": "高差 50 m（不是累计爬升），起伏路段为主", "source": "北京市体育局", "url": "https://tyj.beijing.gov.cn/bjsports/ztzl/tywhxxlyyzlxtj/qxlx/10903016/index.html"},
+    {"segment": "lap", "length_km": 12, "note": "山路起伏不平", "source": "网易", "url": "https://www.163.com/dy/article/BQDHDH2R052388QV.html"}
+  ],
+  "attribution": [
+    "© OpenStreetMap contributors (ODbL)",
+    "Elevation: Mapzen/AWS Terrain Tiles (Terrarium), SRTM via BRouter"
+  ],
+  "elevation_references": []
+}

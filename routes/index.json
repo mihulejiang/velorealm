@@ -7,5 +7,23 @@
   "length_m": 6698.8,
   "gain_m": 240.1,
   "path": "jietaisi/route.json"
+ },
+ {
+  "id": "miaofengshan",
+  "name": "妙峰山爬坡",
+  "region": "北京市门头沟区",
+  "type": "climb",
+  "length_m": 19980.9,
+  "gain_m": 832.1,
+  "path": "miaofengshan/route.json"
+ },
+ {
+  "id": "shisanling",
+  "name": "十三陵水库环湖",
+  "region": "北京市昌平区",
+  "type": "loop",
+  "length_m": 12143.6,
+  "gain_m": 141.6,
+  "path": "shisanling/route.json"
  }
 ]
