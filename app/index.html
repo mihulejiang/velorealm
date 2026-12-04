@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111311">
+<title>VeloRealm · 虚拟骑行</title>
+<link rel="stylesheet" href="vendor/maplibre/maplibre-gl.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="map"></div>
+<div class="vignette"></div>
+
+<!-- 顶部左：品牌、路线、设备 -->
+<header class="toolbar left glass">
+  <span class="brand"><span class="logo"></span>VeloRealm</span>
+  <span class="divider"></span>
+  <label class="select-pill" title="选择路线">
+    <span data-icon="flag"></span>
+    <select id="routeSel"></select>
+    <span data-icon="chevron-down" class="chev"></span>
+  </label>
+  <span class="divider"></span>
+  <button class="pill device" id="btnTrainer" title="连接蓝牙 FTMS 骑行台"><span class="status-dot"></span><span data-icon="bluetooth"></span><span class="lbl">骑行台</span></button>
+  <button class="pill device" id="btnHr" title="连接蓝牙心率带"><span class="status-dot"></span><span data-icon="heart"></span><span class="lbl">心率带</span></button>
+  <button class="pill device" id="btnSim" title="没有骑行台时用键盘模拟"><span class="status-dot"></span><span data-icon="keyboard"></span><span class="lbl">键盘模拟</span></button>
+</header>
+
+<!-- 顶部右：地图与设置 -->
+<nav class="toolbar right glass">
+  <div class="segmented" id="camModes" role="radiogroup" aria-label="镜头">
+    <button data-mode="chase" title="跟随骑手（3D 追尾）"><span data-icon="video"></span><span class="lbl">跟随</span></button>
+    <button data-mode="overhead" title="俯视跟随，北朝上"><span data-icon="compass"></span><span class="lbl">俯视</span></button>
+    <button data-mode="free" title="自由浏览（拖动地图时自动切换）"><span data-icon="map"></span><span class="lbl">自由</span></button>
+  </div>
+  <button class="icon-btn" id="btn3d" title="3D 地形"><span data-icon="mountain"></span></button>
+  <div class="menu-wrap">
+    <button class="icon-btn" id="btnBasemap" title="底图"><span data-icon="layers"></span></button>
+    <div class="menu glass" id="basemapMenu" role="menu"></div>
+  </div>
+  <div class="menu-wrap">
+    <button class="icon-btn" id="btnSettings" title="骑行设置"><span data-icon="settings-2"></span></button>
+    <div class="menu glass settings" id="settingsMenu">
+      <div class="field">
+        <div class="field-head"><span>骑行台难度</span><b id="diffVal">50%</b></div>
+        <input id="difficulty" type="range" min="0" max="100" step="10" value="50">
+        <p class="hint">发给骑行台的坡度 = 实际坡度 × 难度。快捷键 <kbd>-</kbd> <kbd>=</kbd></p>
+      </div>
+      <div class="field row">
+        <span>体重</span>
+        <span class="num-input"><input id="riderKg" type="number" min="30" max="150" value="70"><em>kg</em></span>
+      </div>
+      <button class="menu-item" id="btnLog"><span data-icon="terminal"></span>设备日志</button>
+    </div>
+  </div>
+</nav>
+
+<!-- 计时段 -->
+<div class="segment-pill glass" id="segPill">
+  <span data-icon="timer" class="seg-ic"></span>
+  <div><div class="eyebrow" id="segName"></div><div class="seg-main" id="segMain"></div></div>
+</div>
+
+<!-- 左：输出指标 -->
+<section class="card metrics glass" id="metrics">
+  <div class="eyebrow">功率</div>
+  <div class="hero"><span id="mPower">0</span><span class="unit">W</span></div>
+  <div class="sub"><span id="mWkg">0.0</span><span class="unit">W/kg</span><span class="sep">·</span><span class="unit">均</span><span id="mAvgP">0</span><span class="unit">W</span></div>
+  <div class="kpis">
+    <div class="kpi"><span class="eyebrow"><i class="swatch cad"></i>踏频</span><span><b id="mCad">0</b><em>rpm</em></span></div>
+    <div class="kpi"><span class="eyebrow"><i class="swatch hr"></i>心率</span><span><b id="mHr">--</b><em>bpm</em></span></div>
+    <div class="kpi"><span class="eyebrow"><i class="swatch spd"></i>速度</span><span><b id="mSpeed">0.0</b><em>km/h</em></span></div>
+    <div class="kpi"><span class="eyebrow"><i class="swatch ele"></i>海拔</span><span><b id="mEle">0</b><em>m</em></span></div>
+  </div>
+</section>
+
+<!-- 右：坡度 -->
+<section class="card grade glass" id="gradeCard">
+  <div class="eyebrow">坡度</div>
+  <div class="hero"><span id="gNow">0.0</span><span class="unit">%</span></div>
+  <div class="sub">骑行台 <b id="gSent">--</b><span class="unit">%</span><span class="sep">·</span>难度 <b id="gDiff">50</b><span class="unit">%</span></div>
+  <div class="ahead">
+    <div class="ahead-head"><span class="eyebrow">前方 1 km</span><span class="eyebrow" id="aheadAvg"></span></div>
+    <div class="bars" id="aheadBars"></div>
+  </div>
+  <div class="remain">
+    <div><span class="eyebrow">剩余</span><span><b id="rKm">0.00</b><em>km</em></span></div>
+    <div><span class="eyebrow">剩余爬升</span><span><b id="rUp">0</b><em>m</em></span></div>
+  </div>
+</section>
+
+<!-- 底部：剖面与控制 -->
+<footer class="dock glass">
+  <div class="controls">
+    <button class="round primary" id="btnPause" title="暂停 / 继续（空格）"><span data-icon="pause"></span></button>
+    <button class="round" id="btnReset" title="重新开始"><span data-icon="rotate-ccw"></span></button>
+    <button class="round" id="btnExport" title="导出 TCX（Strava / Garmin / 骑迹）"><span data-icon="download"></span></button>
+  </div>
+  <div class="profile-wrap">
+    <canvas id="profile"></canvas>
+    <div class="profile-tip" id="profileTip"></div>
+  </div>
+  <div class="totals">
+    <div><span class="eyebrow">用时</span><b id="tTime">0:00</b></div>
+    <div><span class="eyebrow">距离</span><b><span id="tDist">0.00</span><em>km</em></b></div>
+    <div><span class="eyebrow">爬升</span><b><span id="tGain">0</span><em>m</em></b></div>
+    <div><span class="eyebrow">进度</span><b><span id="tPct">0</span><em>%</em></b></div>
+  </div>
+  <div class="progress"><i id="progressBar"></i></div>
+</footer>
+
+<!-- 居中提示 / 完赛 -->
+<div class="overlay" id="overlay">
+  <div class="dialog glass" id="dialog"></div>
+</div>
+
+<!-- 设备日志抽屉 -->
+<aside class="drawer glass" id="drawer">
+  <div class="drawer-head"><span><span data-icon="terminal"></span>设备日志</span><button class="icon-btn" id="btnLogClose" title="关闭"><span data-icon="x"></span></button></div>
+  <div class="log" id="log"></div>
+</aside>
+
+<div class="toasts" id="toasts"></div>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+# 地形瓦片缓存，可由 tools/dem.py 重新下载
+tools/.cache/
+__pycache__/
+.DS_Store
+node_modules/

@@ -1,0 +1,226 @@
+// 3D 地图视图：MapLibre GL + AWS Terrarium 地形（与 VeloTrace 同一套免 Key 底图），
+// 按坡度着色的路线、已骑轨迹、骑手标记，以及逐帧平滑的跟随镜头。
+import * as maplibregl from '../vendor/maplibre/maplibre-gl.mjs';
+
+maplibregl.setWorkerUrl(new URL('../vendor/maplibre/maplibre-gl-worker.mjs', import.meta.url).href);
+
+const TERRARIUM = ['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'];
+export const BASEMAPS = {
+  satellite: { label: '卫星', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'], attribution: '© Esri, Maxar, Earthstar Geographics', maxzoom: 18, bg: '#161b22' },
+  topo: { label: '地形', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}'], attribution: '© Esri, HERE, Garmin, OpenStreetMap contributors', maxzoom: 18, bg: '#ebe8e0' },
+  dark: { label: '暗色', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'], attribution: '© Esri, HERE, Garmin, OpenStreetMap contributors', maxzoom: 16, bg: '#222326' },
+};
+
+/** 坡度配色，与 VeloTrace gradeColor 一致的经典爬坡色阶 */
+export function gradeColor(g) {
+  if (g <= -4) return '#0ea5e9';
+  if (g < 1.5) return '#22c55e';
+  if (g < 4) return '#84cc16';
+  if (g < 6.5) return '#eab308';
+  if (g < 9.5) return '#f97316';
+  if (g < 13) return '#ef4444';
+  return '#a855f7';
+}
+
+function buildStyle(basemapId, terrain, exaggeration) {
+  const b = BASEMAPS[basemapId] ?? BASEMAPS.satellite;
+  return {
+    version: 8,
+    sources: {
+      basemap: { type: 'raster', tiles: b.tiles, tileSize: 256, maxzoom: b.maxzoom, attribution: b.attribution },
+      dem: { type: 'raster-dem', tiles: TERRARIUM, tileSize: 256, maxzoom: 15, encoding: 'terrarium' },
+      hillshade: { type: 'raster-dem', tiles: TERRARIUM, tileSize: 256, maxzoom: 15, encoding: 'terrarium' },
+    },
+    layers: [
+      { id: 'bg', type: 'background', paint: { 'background-color': b.bg } },
+      { id: 'basemap', type: 'raster', source: 'basemap', paint: { 'raster-fade-duration': 200 } },
+      { id: 'hillshade', type: 'hillshade', source: 'hillshade', layout: { visibility: terrain ? 'visible' : 'none' },
+        paint: { 'hillshade-exaggeration': basemapId === 'dark' ? 0.35 : 0.4, 'hillshade-shadow-color': '#0f172a', 'hillshade-highlight-color': '#ffffff' } },
+    ],
+    terrain: terrain ? { source: 'dem', exaggeration } : undefined,
+    sky: { 'sky-color': '#7fa7d6', 'horizon-color': '#d9e4ef', 'fog-color': '#c9d6e3', 'sky-horizon-blend': 0.6, 'horizon-fog-blend': 0.8, 'fog-ground-blend': 0.85 },
+  };
+}
+
+const toRad = Math.PI / 180;
+function bearing(lon1, lat1, lon2, lat2) {
+  const p1 = lat1 * toRad, p2 = lat2 * toRad, dl = (lon2 - lon1) * toRad;
+  const y = Math.sin(dl) * Math.cos(p2);
+  const x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
+  return (Math.atan2(y, x) / toRad + 360) % 360;
+}
+const angleDelta = (from, to) => ((to - from + 540) % 360) - 180;
+
+export const CAMERA_MODES = {
+  chase: { label: '跟随', pitch: 62, zoom: 16.3 },
+  overhead: { label: '俯视', pitch: 0, zoom: 15.2 },
+  free: { label: '自由' },
+};
+
+export class RideMap extends EventTarget {
+  constructor(container, { basemap = 'satellite', terrain = true, exaggeration = 1.5 } = {}) {
+    super();
+    this.opts = { basemap, terrain, exaggeration };
+    this.mode = 'chase';
+    this.route = null;
+    this.camBearing = null;
+    this.camCenter = null;
+    this.progressPainted = -1;
+    this.map = new maplibregl.Map({
+      container,
+      style: buildStyle(basemap, terrain, exaggeration),
+      center: [116.08, 39.88],
+      zoom: 13,
+      pitch: 0,
+      maxPitch: 80,
+      attributionControl: false,
+      fadeDuration: 150,
+      canvasContextAttributes: { antialias: true },
+    });
+    this.map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-right');
+    this.ready = new Promise((resolve) => this.map.once('load', resolve));
+    // 用户手动拖动 / 缩放 / 旋转时，镜头交还给用户
+    const release = (e) => { if (e.originalEvent && this.mode !== 'free') this.setMode('free', true); };
+    ['dragstart', 'rotatestart', 'pitchstart'].forEach((ev) => this.map.on(ev, release));
+    // 滚轮 / 双指缩放不退出跟随：缩放期间镜头让路，结束后记住该模式的跟随距离
+    this.zoomPref = {};
+    this.userZooming = false;
+    this.map.on('zoomstart', (e) => { if (e.originalEvent) this.userZooming = true; });
+    this.map.on('zoomend', (e) => {
+      if (!this.userZooming) return;
+      this.userZooming = false;
+      if (this.mode !== 'free') this.zoomPref[this.mode] = this.map.getZoom();
+    });
+    this.map.on('style.load', () => this.addRouteLayers());
+
+    const el = document.createElement('div');
+    el.className = 'rider-marker';
+    el.innerHTML = '<span class="pulse"></span><span class="dot"></span>';
+    this.marker = new maplibregl.Marker({ element: el, pitchAlignment: 'map', rotationAlignment: 'map' });
+  }
+
+  setMode(mode, byUser = false) {
+    this.mode = mode;
+    this.camBearing = null;
+    this.camCenter = null;
+    this.dispatchEvent(new CustomEvent('mode', { detail: { mode, byUser } }));
+  }
+
+  setBasemap(id) {
+    this.opts.basemap = id;
+    this.map.setStyle(buildStyle(id, this.opts.terrain, this.opts.exaggeration));
+  }
+
+  setTerrain(on) {
+    this.opts.terrain = on;
+    this.map.setTerrain(on ? { source: 'dem', exaggeration: this.opts.exaggeration } : null);
+    if (this.map.getLayer('hillshade')) this.map.setLayoutProperty('hillshade', 'visibility', on ? 'visible' : 'none');
+  }
+
+  async setRoute(route) {
+    this.route = route;
+    this.progressPainted = -1;
+    // 预计算：路线长度归一化进度、坡度渐变
+    const n = route.d.length;
+    const stops = [];
+    let last = null;
+    for (let i = 0; i < n; i += 2) {
+      const c = gradeColor(route.grade[i]);
+      if (c !== last || i >= n - 2) { stops.push(route.d[i] / route.length, c); last = c; }
+    }
+    // line-progress 渐变要求递增的停靠点
+    const dedup = [];
+    for (let i = 0; i < stops.length; i += 2) {
+      if (dedup.length && stops[i] <= dedup[dedup.length - 2]) continue;
+      dedup.push(stops[i], stops[i + 1]);
+    }
+    this.gradeGradient = ['interpolate', ['linear'], ['line-progress'], ...dedup];
+    this.geojson = { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: route.lon.map((lon, i) => [lon, route.lat[i]]) } };
+    await this.ready;
+    this.addRouteLayers();
+    this.marker.setLngLat([route.lon[0], route.lat[0]]).addTo(this.map);
+    this.overview();
+  }
+
+  addRouteLayers() {
+    const m = this.map;
+    if (!this.geojson || !m.isStyleLoaded()) return;
+    if (m.getSource('route')) { m.getSource('route').setData(this.geojson); }
+    else {
+      m.addSource('route', { type: 'geojson', data: this.geojson, lineMetrics: true });
+      m.addLayer({ id: 'route-casing', type: 'line', source: 'route', layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: { 'line-color': '#090d16', 'line-width': ['interpolate', ['linear'], ['zoom'], 12, 6, 17, 13], 'line-opacity': 0.5 } });
+      m.addLayer({ id: 'route-line', type: 'line', source: 'route', layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: { 'line-gradient': this.gradeGradient, 'line-width': ['interpolate', ['linear'], ['zoom'], 12, 3.5, 17, 8] } });
+      m.addLayer({ id: 'route-done-glow', type: 'line', source: 'route', layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: { 'line-gradient': this.doneGradient(0), 'line-width': ['interpolate', ['linear'], ['zoom'], 12, 9, 17, 18], 'line-blur': 4, 'line-opacity': 0.45 } });
+      m.addLayer({ id: 'route-done', type: 'line', source: 'route', layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: { 'line-gradient': this.doneGradient(0), 'line-width': ['interpolate', ['linear'], ['zoom'], 12, 3.5, 17, 8] } });
+    }
+    const ends = { type: 'FeatureCollection', features: [0, this.route.d.length - 1].map((i, k) => ({ type: 'Feature', properties: { role: k ? 'end' : 'start' }, geometry: { type: 'Point', coordinates: [this.route.lon[i], this.route.lat[i]] } })) };
+    if (m.getSource('ends')) m.getSource('ends').setData(ends);
+    else {
+      m.addSource('ends', { type: 'geojson', data: ends });
+      m.addLayer({ id: 'ends', type: 'circle', source: 'ends', paint: { 'circle-radius': 6.5, 'circle-color': ['match', ['get', 'role'], 'start', '#22c55e', '#ef4444'], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2.5, 'circle-pitch-alignment': 'map' } });
+    }
+    this.progressPainted = -1;
+  }
+
+  doneGradient(frac) {
+    const f = Math.min(0.9999, Math.max(0.0001, frac));
+    return ['step', ['line-progress'], 'rgba(93,202,165,0.95)', f, 'rgba(93,202,165,0)'];
+  }
+
+  /** 全路线概览 */
+  overview(duration = 900) {
+    if (!this.route) return;
+    const lons = this.route.lon, lats = this.route.lat;
+    const bounds = [[Math.min(...lons), Math.min(...lats)], [Math.max(...lons), Math.max(...lats)]];
+    // 边距随窗口变化：两侧让出指标卡，底部让出剖面栏
+    const { clientWidth: w, clientHeight: h } = this.map.getContainer();
+    const side = Math.round(Math.min(300, w * 0.26)), bottom = Math.round(Math.min(220, h * 0.24));
+    this.map.fitBounds(bounds, { padding: { top: Math.round(Math.min(110, h * 0.14)), bottom, left: side, right: side }, pitch: 50, bearing: -18, duration });
+  }
+
+  /** 每帧调用：dist 为平滑后的骑手位置（米），dt 秒 */
+  frame(dist, dt) {
+    const r = this.route;
+    if (!r) return;
+    const p = r.at(dist);
+    this.marker.setLngLat([p.lon, p.lat]);
+
+    const frac = dist / r.length;
+    if (Math.abs(frac - this.progressPainted) > 0.0004 && this.map.getLayer('route-done')) {
+      const g = this.doneGradient(frac);
+      this.map.setPaintProperty('route-done', 'line-gradient', g);
+      this.map.setPaintProperty('route-done-glow', 'line-gradient', g);
+      this.progressPainted = frac;
+    }
+
+    if (this.mode === 'free' || this.userZooming) return;
+    const cfg = CAMERA_MODES[this.mode];
+    const zoomTarget = this.zoomPref[this.mode] ?? cfg.zoom;
+    // 镜头中心：前后 30 m 平均，抹掉急弯的抖动；朝向：看向前方 120 m（俯视模式朝北）
+    const a = r.at(dist - 30), b = r.at(dist + 30), ahead = r.at(dist + 120);
+    const target = [(a.lon + b.lon + p.lon) / 3, (a.lat + b.lat + p.lat) / 3];
+    const k = 1 - Math.exp(-dt / 0.35);
+    if (!this.camCenter) this.camCenter = target;
+    else this.camCenter = [this.camCenter[0] + (target[0] - this.camCenter[0]) * k, this.camCenter[1] + (target[1] - this.camCenter[1]) * k];
+    let brg = 0;
+    if (this.mode === 'chase') {
+      const want = bearing(p.lon, p.lat, ahead.lon, ahead.lat);
+      const kb = 1 - Math.exp(-dt / 0.9);
+      this.camBearing = this.camBearing == null ? want : (this.camBearing + angleDelta(this.camBearing, want) * kb + 360) % 360;
+      brg = this.camBearing;
+    }
+    const kz = 1 - Math.exp(-dt / 0.6);
+    this.map.jumpTo({
+      center: this.camCenter,
+      bearing: brg,
+      pitch: this.map.getPitch() + (cfg.pitch - this.map.getPitch()) * kz,
+      zoom: this.map.getZoom() + (zoomTarget - this.map.getZoom()) * kz,
+    });
+  }
+
+  resize() { this.map.resize(); }
+}

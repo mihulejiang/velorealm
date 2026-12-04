@@ -1,0 +1,8 @@
+{
+  "name": "velorealm-app",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-timeout=10000 test/*.test.mjs"
+  }
+}

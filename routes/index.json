@@ -1,0 +1,11 @@
+[
+ {
+  "id": "jietaisi",
+  "name": "戒台寺爬坡",
+  "region": "北京市门头沟区",
+  "type": "climb",
+  "length_m": 6698.8,
+  "gain_m": 240.1,
+  "path": "jietaisi/route.json"
+ }
+]

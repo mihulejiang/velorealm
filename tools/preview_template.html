@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>路线预览</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#2a2f3a; --fg:#e6e8ec; --muted:#8a92a3; --accent:#4cc2ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:13px/1.45 -apple-system,"PingFang SC",sans-serif; background:var(--bg); color:var(--fg); }
+  header { display:flex; align-items:baseline; gap:16px; padding:10px 16px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:16px; margin:0; }
+  header .kpi { color:var(--muted); }
+  header .kpi b { color:var(--fg); font-weight:600; margin-right:2px; }
+  main { display:grid; grid-template-columns: 1fr 420px; gap:0; height:calc(100vh - 45px); }
+  #left { display:grid; grid-template-rows: 1fr 260px; min-width:0; }
+  #map { min-height:0; }
+  #profile { position:relative; border-top:1px solid var(--line); background:var(--panel); }
+  #profile canvas { width:100%; height:100%; display:block; }
+  #tip { position:absolute; top:8px; left:56px; color:var(--muted); pointer-events:none; }
+  #tip b { color:var(--fg); }
+  aside { border-left:1px solid var(--line); overflow:auto; padding:10px 14px; background:var(--panel); }
+  h2 { font-size:12px; color:var(--muted); font-weight:600; margin:14px 0 6px; text-transform:uppercase; letter-spacing:.04em; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:right; padding:3px 4px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th:first-child, td:first-child { text-align:left; white-space:normal; }
+  th { color:var(--muted); font-weight:500; }
+  .legend { display:flex; gap:10px; flex-wrap:wrap; color:var(--muted); margin-top:4px; }
+  .legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:4px; vertical-align:-1px; }
+  .note { color:var(--muted); font-size:12px; }
+  .ok { color:#5fd38d; } .warn { color:#f0b44c; }
+  .toggles label { margin-right:10px; color:var(--muted); cursor:pointer; }
+  #mapmsg { display:none; padding:12px; color:var(--muted); }
+  @media (max-width: 1000px) {
+    main { grid-template-columns: 1fr; height:auto; }
+    #left { grid-template-rows: 360px 240px; }
+    aside { border-left:0; border-top:1px solid var(--line); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title"></h1>
+  <span class="kpi" id="kpi"></span>
+</header>
+<main>
+  <div id="left">
+    <div id="map"><div id="mapmsg">地图库未加载（离线），仅显示剖面图与统计。</div></div>
+    <div id="profile"><canvas id="cv"></canvas><div id="tip"></div></div>
+  </div>
+  <aside>
+    <div class="toggles">
+      <label><input type="checkbox" id="showRaw" checked> 叠加对比：Terrarium（白）/ SRTM（蓝）/ 仅 DEM 平滑（黄）</label>
+    </div>
+    <div class="legend" id="legend"></div>
+    <h2>分段</h2>
+    <table id="segs"></table>
+    <h2>对照公开基准</h2>
+    <table id="bench"></table>
+    <h2>加工参数</h2>
+    <div class="note" id="proc"></div>
+    <h2>数据来源</h2>
+    <div class="note" id="attr"></div>
+  </aside>
+</main>
+<script>
+const DATA = /*__DATA__*/null;
+const R = DATA.route;
+const BANDS = [[-99,0,'#5aa9e6'],[0,2,'#5fd38d'],[2,4,'#c6d84c'],[4,6,'#f0b44c'],[6,8,'#f07c3c'],[8,10,'#e5484d'],[10,99,'#a03cc8']];
+const gcol = g => (BANDS.find(b => g >= b[0] && g < b[1]) || BANDS[BANDS.length-1])[2];
+const fmt = (v, n=1) => v == null ? '—' : Number(v).toFixed(n);
+
+document.title = R.name + ' · 路线预览';
+document.getElementById('title').textContent = R.name;
+const S = R.summary;
+document.getElementById('kpi').innerHTML =
+  `<b>${fmt(S.length_m/1000,2)}</b>km · 累计爬升 <b>${fmt(S.gain_m,0)}</b>m · 净升 <b>${fmt(S.net_m,0)}</b>m · 平均 <b>${fmt(S.avg_grade)}</b>% · 100 m 最大 <b>${fmt(S.max_grade_100m)}</b>%`;
+document.getElementById('legend').innerHTML = BANDS.map(b =>
+  `<span><i style="background:${b[2]}"></i>${b[0]===-99?'<0':b[1]===99?'≥'+b[0]:b[0]+'–'+b[1]}%</span>`).join('');
+
+document.getElementById('segs').innerHTML =
+  '<tr><th>分段</th><th>km</th><th>爬升</th><th>平均%</th><th>100m最大%</th><th>原始爬升 T/S</th></tr>' +
+  R.segments.map(s => `<tr><td>${s.name}${s.timed?' ⏱':''}</td><td>${fmt(s.length_m/1000,2)}</td><td>${fmt(s.gain_m,0)}</td><td>${fmt(s.avg_grade)}</td><td>${fmt(s.max_grade_100m)}</td><td>${fmt(s.raw_terrarium_gain_m,0)} / ${fmt(s.raw_srtm_gain_m,0)}</td></tr>`).join('');
+
+document.getElementById('bench').innerHTML =
+  '<tr><th>来源</th><th>km 基准/本路线</th><th>爬升 基准/本路线</th><th>偏差</th></tr>' +
+  R.benchmark_checks.map(c => {
+    const d = c.gain_diff_pct; const cls = d == null ? '' : Math.abs(d) <= 10 ? 'ok' : 'warn';
+    return `<tr><td>${c.source}</td><td>${fmt(c.bench_length_km,2)} / ${fmt(c.ours_length_km,2)}</td><td>${c.bench_gain_m ?? '—'} / ${fmt(c.ours_gain_m,0)}</td><td class="${cls}">${d==null?'—':(d>0?'+':'')+d+'%'}</td></tr>`;
+  }).join('');
+const P = R.processing;
+document.getElementById('proc').innerHTML =
+  `重采样 ${P.step_m} m · 平滑 σ=${P.smooth_sigma_m} m · 坡度窗口 ±${P.grade_half_span_m} m<br>${P.elevation}<br>双源不一致点 ${P.dem_disagree_points} · 尖刺剔除 ${P.spike_points}` +
+  (P.elevation_references || []).map(r => `<br>实骑校准：${r.segment} 段 ${r.covered_m[0]}–${r.covered_m[1]} m 用 <a style="color:var(--accent)" href="${r.source}" target="_blank">${r.source.split('/').slice(-3).join('/')}</a>；之后 DEM 平移 ${r.dem_shift_after_m} m`).join('');
+document.getElementById('attr').innerHTML = R.attribution.join('<br>') + '<br>底图：OpenStreetMap / Esri World Imagery（仅本地预览）';
+
+// ---- map ----
+const n = DATA.d.length;
+let cursor = { setLatLng() {} };
+let map = null;
+if (window.L) {
+  map = L.map('map', { zoomControl: true });
+  const osm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap contributors' });
+  const sat = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19, attribution: 'Esri World Imagery' });
+  sat.addTo(map);
+  L.control.layers({ '卫星影像': sat, 'OSM': osm }).addTo(map);
+  for (let i = 0; i < n - 1; i++) {
+    L.polyline([[DATA.lat[i], DATA.lon[i]], [DATA.lat[i+1], DATA.lon[i+1]]], { color: gcol(DATA.grade[i]), weight: 5, opacity: .95 }).addTo(map);
+  }
+  map.fitBounds(L.latLngBounds(DATA.lat.map((la, i) => [la, DATA.lon[i]])), { padding: [24, 24] });
+  L.circleMarker([DATA.lat[0], DATA.lon[0]], { radius: 6, color: '#fff', fillColor: '#5fd38d', fillOpacity: 1 }).addTo(map).bindTooltip('起点');
+  L.circleMarker([DATA.lat[n-1], DATA.lon[n-1]], { radius: 6, color: '#fff', fillColor: '#e5484d', fillOpacity: 1 }).addTo(map).bindTooltip('终点');
+  R.segments.forEach(s => { if (s.start_index > 0) L.circleMarker([DATA.lat[s.start_index], DATA.lon[s.start_index]], { radius: 5, color: '#fff', fillColor: '#4cc2ff', fillOpacity: 1 }).addTo(map).bindTooltip(s.name + ' 起点'); });
+  cursor = L.circleMarker([DATA.lat[0], DATA.lon[0]], { radius: 7, color: '#000', weight: 2, fillColor: '#fff', fillOpacity: 1 }).addTo(map);
+
+} else {
+  document.getElementById('mapmsg').style.display = 'block';
+}
+
+// ---- profile ----
+const cv = document.getElementById('cv'), tip = document.getElementById('tip');
+const pad = { l: 48, r: 12, t: 30, b: 24 };
+let hover = null;
+function draw() {
+  const dpr = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  cv.width = W * dpr; cv.height = H * dpr;
+  const c = cv.getContext('2d'); c.scale(dpr, dpr); c.clearRect(0, 0, W, H);
+  const showRaw = document.getElementById('showRaw').checked;
+  const all = DATA.ele.concat(showRaw ? DATA.terr.concat(DATA.srtm, DATA.dem) : []);
+  let lo = Math.min(...all), hi = Math.max(...all); const span = hi - lo || 1; lo -= span * .08; hi += span * .08;
+  const X = d => pad.l + (d / DATA.d[n-1]) * (W - pad.l - pad.r);
+  const Y = e => H - pad.b - (e - lo) / (hi - lo) * (H - pad.t - pad.b);
+  c.strokeStyle = '#2a2f3a'; c.fillStyle = '#8a92a3'; c.font = '11px sans-serif'; c.lineWidth = 1;
+  for (let k = 0; k <= 4; k++) { const e = lo + (hi - lo) * k / 4; c.beginPath(); c.moveTo(pad.l, Y(e)); c.lineTo(W - pad.r, Y(e)); c.stroke(); c.fillText(e.toFixed(0) + ' m', 4, Y(e) + 4); }
+  const km = DATA.d[n-1] / 1000, stepKm = km > 20 ? 5 : km > 8 ? 2 : 1;
+  for (let k = 0; k <= km; k += stepKm) c.fillText(k + ' km', X(k * 1000) - 10, H - 6);
+  for (let i = 0; i < n - 1; i++) {
+    c.fillStyle = gcol(DATA.grade[i]);
+    c.beginPath(); c.moveTo(X(DATA.d[i]), Y(lo)); c.lineTo(X(DATA.d[i]), Y(DATA.ele[i])); c.lineTo(X(DATA.d[i+1]), Y(DATA.ele[i+1])); c.lineTo(X(DATA.d[i+1]), Y(lo)); c.fill();
+  }
+  if (showRaw) {
+    [['terr', 'rgba(255,255,255,.45)'], ['srtm', 'rgba(76,194,255,.6)'], ['dem', 'rgba(255,214,10,.9)']].forEach(([k, col]) => {
+      c.strokeStyle = col; c.lineWidth = 1; c.beginPath();
+      DATA[k].forEach((e, i) => i ? c.lineTo(X(DATA.d[i]), Y(e)) : c.moveTo(X(DATA.d[i]), Y(e))); c.stroke();
+    });
+  }
+  R.segments.forEach(s => { if (s.start_index > 0) { c.strokeStyle = '#4cc2ff'; c.setLineDash([4, 4]); c.beginPath(); c.moveTo(X(s.start_m), pad.t); c.lineTo(X(s.start_m), H - pad.b); c.stroke(); c.setLineDash([]); } });
+  if (hover != null) {
+    c.strokeStyle = '#fff'; c.beginPath(); c.moveTo(X(DATA.d[hover]), pad.t); c.lineTo(X(DATA.d[hover]), H - pad.b); c.stroke();
+  }
+  cv._X = X;
+}
+cv.addEventListener('mousemove', ev => {
+  const r = cv.getBoundingClientRect(), x = ev.clientX - r.left, W = cv.clientWidth;
+  const d = Math.max(0, Math.min(1, (x - pad.l) / (W - pad.l - pad.r))) * DATA.d[n-1];
+  let i = 0; while (i < n - 1 && DATA.d[i] < d) i++;
+  hover = i; cursor.setLatLng([DATA.lat[i], DATA.lon[i]]);
+  tip.innerHTML = `<b>${(DATA.d[i]/1000).toFixed(2)} km</b> · 海拔 <b>${DATA.ele[i].toFixed(0)} m</b> · 坡度 <b style="color:${gcol(DATA.grade[i])}">${DATA.grade[i].toFixed(1)}%</b> · 仅 DEM ${DATA.dem[i].toFixed(0)} m · 原始 T ${DATA.terr[i].toFixed(0)} / S ${DATA.srtm[i].toFixed(0)}`;
+  draw();
+});
+cv.addEventListener('mouseleave', () => { hover = null; tip.textContent = '鼠标悬停查看坡度'; draw(); });
+document.getElementById('showRaw').addEventListener('change', draw);
+addEventListener('resize', () => { draw(); if (map) map.invalidateSize(); });
+tip.textContent = '鼠标悬停查看坡度';
+draw();
+</script>
+</body>
+</html>

@@ -1,0 +1,115 @@
+{
+  "id": "jietaisi",
+  "name": "戒台寺爬坡",
+  "region": "北京市门头沟区",
+  "type": "climb",
+  "description": "石门营环岛起步，沿石龙南路缓坡到苛萝坨桥，再沿京昆路（X021）爬到戒台寺三岔口垭口。",
+  "geometry": {
+    "file": "geometry.geojson",
+    "generator": "BRouter https://brouter.de , profile=fastbike, 2026-12-03",
+    "waypoints": [
+      {
+        "name": "石门营环岛",
+        "lat": 39.8942372,
+        "lon": 116.1002288,
+        "source": "Nominatim"
+      },
+      {
+        "name": "苛萝坨桥",
+        "lat": 39.8810645,
+        "lon": 116.0902109,
+        "source": "OSM way 55281851 起点"
+      },
+      {
+        "name": "京昆路途经点",
+        "lat": 39.8763309,
+        "lon": 116.0962978,
+        "source": "OSM way 55281851"
+      },
+      {
+        "name": "戒台寺三岔口垭口",
+        "lat": 39.870605,
+        "lon": 116.0761266,
+        "source": "京昆路沿线 Terrarium 高程最高点"
+      }
+    ],
+    "manual_edits": [
+      "裁掉起点环岛绕行的前 18 个点"
+    ]
+  },
+  "segments": [
+    {
+      "id": "leadin",
+      "name": "石龙南路缓坡",
+      "from": "start",
+      "to": {
+        "lat": 39.8810645,
+        "lon": 116.0902109
+      }
+    },
+    {
+      "id": "climb",
+      "name": "戒台寺正式爬坡（苛萝坨桥→垭口）",
+      "from": {
+        "lat": 39.8810645,
+        "lon": 116.0902109
+      },
+      "to": "end",
+      "timed": true
+    }
+  ],
+  "benchmarks": [
+    {
+      "segment": "climb",
+      "length_km": 4.0,
+      "gain_m": 181,
+      "avg_grade": 5.0,
+      "source": "骑部落 / 什么值得买",
+      "url": "https://www.qibuluo.com/view/1143047.html"
+    },
+    {
+      "segment": "climb",
+      "length_km": 4.71,
+      "gain_m": 194,
+      "source": "黑鸟路书 580658",
+      "url": "https://www.blackbirdsport.com/public/routebooks/580658"
+    },
+    {
+      "segment": "climb",
+      "length_km": 4.59,
+      "gain_m": 195,
+      "avg_grade": 4.2,
+      "source": "Strava 赛段 34418943（检索摘要）",
+      "url": "https://www.strava.com/segments/34418943"
+    },
+    {
+      "segment": "climb",
+      "note": "起步几百米约 8%，之后基本 4% 左右",
+      "source": "豆瓣骑行日记",
+      "url": "https://www.douban.com/note/828853588/"
+    },
+    {
+      "segment": "all",
+      "note": "石门营环岛到三岔口约 6 km，其中缓坡约 4 km（含义不明确，仅参考）",
+      "source": "黑鸟线路页",
+      "url": "https://www.blackbirdsport.com/public/routes/18"
+    }
+  ],
+  "attribution": [
+    "© OpenStreetMap contributors (ODbL)",
+    "Elevation: Mapzen/AWS Terrain Tiles (Terrarium), SRTM via BRouter",
+    "Elevation calibration: OpenStreetMap public GPS trace 5618005 (derived relative profile)"
+  ],
+  "elevation_references": [
+    {
+      "file": "ref/leadin-osm5618005.json",
+      "smooth_sigma_m": 20,
+      "note": "缓坡段 150–2500 m：修正苛萝坨桥附近 DEM 河谷下凹"
+    },
+    {
+      "file": "ref/climb-osm5618005.json",
+      "smooth_sigma_m": 20,
+      "note": "正式爬坡 0–3820 m；之后到垭口的约 380 m 仍用 DEM（整体平移保持连续）"
+    }
+  ]
+}

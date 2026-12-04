@@ -1,0 +1,150 @@
+// 骑行状态：路线定位、物理推进、骑行台坡度、分段计时、1 Hz 记录与 TCX 导出。
+import { step, DEFAULTS } from './physics.js';
+
+export const TRAINER_GRADE_MIN = -10;
+export const TRAINER_GRADE_MAX = 20;
+
+export class Route {
+  constructor(json) {
+    this.json = json;
+    this.id = json.id;
+    this.name = json.name;
+    const f = json.points.fields;
+    const idx = (k) => f.indexOf(k);
+    const [iD, iLat, iLon, iEle, iG] = ['d', 'lat', 'lon', 'ele', 'grade'].map(idx);
+    const data = json.points.data;
+    this.d = data.map((r) => r[iD]);
+    this.lat = data.map((r) => r[iLat]);
+    this.lon = data.map((r) => r[iLon]);
+    this.ele = data.map((r) => r[iEle]);
+    this.grade = data.map((r) => r[iG]);
+    this.length = this.d[this.d.length - 1];
+    this.segments = json.segments || [];
+  }
+
+  /** 距离 d 处的插值：{lat, lon, ele, grade, i} */
+  at(dist) {
+    const d = this.d;
+    const x = Math.max(0, Math.min(this.length, dist));
+    let lo = 0, hi = d.length - 1;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (d[mid] <= x) lo = mid; else hi = mid;
+    }
+    const t = d[hi] > d[lo] ? (x - d[lo]) / (d[hi] - d[lo]) : 0;
+    const lerp = (a) => a[lo] + (a[hi] - a[lo]) * t;
+    return { lat: lerp(this.lat), lon: lerp(this.lon), ele: lerp(this.ele), grade: lerp(this.grade), i: lo };
+  }
+}
+
+/** 发给骑行台的坡度：实际坡度 × 难度系数，限制在骑行台常见范围内 */
+export function trainerGrade(realGrade, difficulty) {
+  const g = realGrade * difficulty;
+  return Math.max(TRAINER_GRADE_MIN, Math.min(TRAINER_GRADE_MAX, Math.round(g * 10) / 10));
+}
+
+export class Ride {
+  constructor(route, rider = {}) {
+    this.route = route;
+    this.rider = { ...DEFAULTS, ...rider };
+    this.dist = 0;
+    this.speed = 0; // m/s
+    this.moving = 0; // 移动时间 s
+    this.elapsed = 0;
+    this.started = false;
+    this.finished = false;
+    this.startWall = null;
+    this.samples = [];
+    this.nextSampleAt = 0;
+    this.segmentTimes = {}; // id -> { start, end }
+    this.input = { power: 0, cadence: 0, heartRate: null };
+    this.energyJ = 0;
+  }
+
+  setInput(partial) { Object.assign(this.input, partial); }
+
+  get position() { return this.route.at(this.dist); }
+
+  /** 推进 dt 秒 */
+  update(dt) {
+    if (this.finished) return;
+    const { power } = this.input;
+    if (!this.started) {
+      if (power > 0) { this.started = true; this.startWall = new Date(); } else return;
+    }
+    this.elapsed += dt;
+    const pos = this.route.at(this.dist);
+    this.speed = step(this.speed, power, pos.grade, pos.ele, dt, this.rider);
+    const prev = this.dist;
+    this.dist = Math.min(this.route.length, this.dist + this.speed * dt);
+    if (this.speed > 0.3 || power > 0) this.moving += dt;
+    this.energyJ += Math.max(0, power) * dt;
+
+    for (const s of this.route.segments) {
+      if (!s.timed) continue;
+      const rec = (this.segmentTimes[s.id] ||= {});
+      if (rec.start == null && prev <= s.start_m && this.dist >= s.start_m) rec.start = this.crossTime(prev, s.start_m, dt);
+      if (rec.start != null && rec.end == null && this.dist >= s.end_m) rec.end = this.crossTime(prev, s.end_m, dt);
+    }
+
+    if (this.elapsed >= this.nextSampleAt) {
+      this.record();
+      this.nextSampleAt += 1;
+    }
+    if (this.dist >= this.route.length) {
+      this.finished = true;
+      this.record();
+    }
+  }
+
+  crossTime(prev, mark, dt) {
+    const frac = this.dist > prev ? (mark - prev) / (this.dist - prev) : 1;
+    return this.elapsed - dt + dt * frac;
+  }
+
+  record() {
+    const p = this.route.at(this.dist);
+    this.samples.push({
+      t: Math.round(this.elapsed),
+      d: this.dist, lat: p.lat, lon: p.lon, ele: p.ele,
+      power: Math.round(this.input.power || 0),
+      cadence: Math.round(this.input.cadence || 0),
+      hr: this.input.heartRate ?? null,
+      speed: this.speed,
+    });
+  }
+
+  segmentResult(id) {
+    const r = this.segmentTimes[id];
+    if (!r || r.start == null) return null;
+    return { start: r.start, end: r.end ?? null, time: (r.end ?? this.elapsed) - r.start, done: r.end != null };
+  }
+
+  get avgPower() { return this.moving > 0 ? this.energyJ / this.moving : 0; }
+
+  /** 导出 TCX（Strava/Garmin 可导入，含功率扩展） */
+  toTcx() {
+    const t0 = this.startWall ?? new Date();
+    const iso = (s) => new Date(t0.getTime() + s * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const pts = this.samples.map((s) => [
+      '<Trackpoint>',
+      `<Time>${iso(s.t)}</Time>`,
+      `<Position><LatitudeDegrees>${s.lat.toFixed(7)}</LatitudeDegrees><LongitudeDegrees>${s.lon.toFixed(7)}</LongitudeDegrees></Position>`,
+      `<AltitudeMeters>${s.ele.toFixed(1)}</AltitudeMeters>`,
+      `<DistanceMeters>${s.d.toFixed(1)}</DistanceMeters>`,
+      s.hr ? `<HeartRateBpm><Value>${s.hr}</Value></HeartRateBpm>` : '',
+      `<Cadence>${s.cadence}</Cadence>`,
+      `<Extensions><ns3:TPX><ns3:Speed>${s.speed.toFixed(2)}</ns3:Speed><ns3:Watts>${s.power}</ns3:Watts></ns3:TPX></Extensions>`,
+      '</Trackpoint>',
+    ].join('')).join('\n');
+    return `<?xml version="1.0" encoding="UTF-8"?>
+<TrainingCenterDatabase xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2" xmlns:ns3="http://www.garmin.com/xmlschemas/ActivityExtension/v2">
+<Activities><Activity Sport="Biking"><Id>${iso(0)}</Id>
+<Lap StartTime="${iso(0)}"><TotalTimeSeconds>${this.elapsed.toFixed(1)}</TotalTimeSeconds><DistanceMeters>${this.dist.toFixed(1)}</DistanceMeters><Calories>${Math.round(this.energyJ / 4184 / 0.24)}</Calories><Intensity>Active</Intensity><TriggerMethod>Manual</TriggerMethod>
+<Track>
+${pts}
+</Track></Lap>
+<Notes>VeloRealm 虚拟骑行：${this.route.name}</Notes>
+</Activity></Activities></TrainingCenterDatabase>`;
+  }
+}

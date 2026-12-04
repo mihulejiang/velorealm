@@ -1,0 +1,121 @@
+// 海拔剖面：整条路线按坡度着色，已骑部分压暗，骑手位置逐帧平滑，悬停显示读数。
+import { gradeColor } from './map3d.js';
+
+export class Profile {
+  constructor(canvas, tip) {
+    this.cv = canvas;
+    this.tip = tip;
+    this.route = null;
+    this.dist = 0;
+    this.hoverX = null;
+    this.dirty = true;
+    canvas.addEventListener('pointermove', (e) => { this.hoverX = e.offsetX; this.dirty = true; });
+    canvas.addEventListener('pointerleave', () => { this.hoverX = null; this.dirty = true; this.tip.classList.remove('show'); });
+    new ResizeObserver(() => { this.dirty = true; }).observe(canvas);
+  }
+
+  setRoute(route) {
+    this.route = route;
+    let lo = Infinity, hi = -Infinity;
+    for (const e of route.ele) { lo = Math.min(lo, e); hi = Math.max(hi, e); }
+    const span = hi - lo || 1;
+    this.lo = lo - span * 0.12;
+    this.hi = hi + span * 0.08;
+    this.dirty = true;
+  }
+
+  setDist(d) {
+    if (Math.abs(d - this.dist) > 0.5) { this.dist = d; this.dirty = true; }
+  }
+
+  draw() {
+    const r = this.route;
+    if (!r || !this.dirty) return;
+    this.dirty = false;
+    const dpr = devicePixelRatio || 1;
+    const W = this.cv.clientWidth, H = this.cv.clientHeight;
+    if (!W || !H) return;
+    if (this.cv.width !== Math.round(W * dpr) || this.cv.height !== Math.round(H * dpr)) {
+      this.cv.width = Math.round(W * dpr); this.cv.height = Math.round(H * dpr);
+    }
+    const c = this.cv.getContext('2d');
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.clearRect(0, 0, W, H);
+    const pad = { l: 36, r: 8, t: 10, b: 18 };
+    const X = (d) => pad.l + (d / r.length) * (W - pad.l - pad.r);
+    const Y = (e) => H - pad.b - ((e - this.lo) / (this.hi - this.lo)) * (H - pad.t - pad.b);
+    const base = H - pad.b;
+
+    // 网格与刻度
+    c.font = '500 10px "Inter Variable", "PingFang SC", sans-serif';
+    c.fillStyle = 'rgba(208,206,198,.55)';
+    c.strokeStyle = 'rgba(255,255,255,.06)';
+    c.lineWidth = 1;
+    const eStep = niceStep((this.hi - this.lo) / 3);
+    for (let e = Math.ceil(this.lo / eStep) * eStep; e <= this.hi; e += eStep) {
+      c.beginPath(); c.moveTo(pad.l, Math.round(Y(e)) + 0.5); c.lineTo(W - pad.r, Math.round(Y(e)) + 0.5); c.stroke();
+      c.fillText(`${Math.round(e)}`, 2, Y(e) + 3);
+    }
+    // 刻度间距按画布宽度取，保证标签间至少 44 px
+    const pxPerKm = (W - pad.l - pad.r) / (r.length / 1000);
+    const kmStep = [1, 2, 5, 10, 20, 50, 100].find((s) => s * pxPerKm >= 44) ?? 100;
+    for (let k = 0; k * 1000 <= r.length; k += kmStep) c.fillText(`${k} km`, Math.min(X(k * 1000) - 4, W - 34), H - 4);
+
+    // 按坡度着色的填充（垂直渐变让底部融入背景）
+    const fade = c.createLinearGradient(0, pad.t, 0, base);
+    fade.addColorStop(0, 'rgba(0,0,0,0)');
+    fade.addColorStop(1, 'rgba(0,0,0,.55)');
+    for (let i = 0; i < r.d.length - 1; i++) {
+      c.fillStyle = gradeColor(r.grade[i]);
+      c.globalAlpha = r.d[i + 1] <= this.dist ? 0.28 : 0.9;
+      c.beginPath();
+      c.moveTo(X(r.d[i]), base); c.lineTo(X(r.d[i]), Y(r.ele[i]));
+      c.lineTo(X(r.d[i + 1]) + 0.6, Y(r.ele[i + 1])); c.lineTo(X(r.d[i + 1]) + 0.6, base);
+      c.fill();
+    }
+    c.globalAlpha = 1;
+    c.fillStyle = fade;
+    c.fillRect(pad.l, pad.t, W - pad.l - pad.r, base - pad.t);
+    // 轮廓线
+    c.beginPath();
+    r.ele.forEach((e, i) => (i ? c.lineTo(X(r.d[i]), Y(e)) : c.moveTo(X(r.d[i]), Y(e))));
+    c.strokeStyle = 'rgba(255,255,255,.75)'; c.lineWidth = 1.25; c.stroke();
+
+    // 计时段
+    for (const s of r.segments) {
+      if (!s.timed) continue;
+      c.fillStyle = 'rgba(93,202,165,.10)';
+      c.fillRect(X(s.start_m), pad.t, X(s.end_m) - X(s.start_m), base - pad.t);
+      c.strokeStyle = 'rgba(93,202,165,.7)'; c.setLineDash([3, 3]);
+      [s.start_m, s.end_m].forEach((m) => { c.beginPath(); c.moveTo(Math.round(X(m)) + 0.5, pad.t); c.lineTo(Math.round(X(m)) + 0.5, base); c.stroke(); });
+      c.setLineDash([]);
+    }
+
+    // 骑手
+    const p = r.at(this.dist);
+    const px = X(this.dist), py = Y(p.ele);
+    c.strokeStyle = 'rgba(93,202,165,.5)'; c.lineWidth = 1;
+    c.beginPath(); c.moveTo(px, py); c.lineTo(px, base); c.stroke();
+    c.fillStyle = 'rgba(93,202,165,.25)'; c.beginPath(); c.arc(px, py, 9, 0, Math.PI * 2); c.fill();
+    c.fillStyle = '#5dcaa5'; c.strokeStyle = '#fff'; c.lineWidth = 2;
+    c.beginPath(); c.arc(px, py, 4.5, 0, Math.PI * 2); c.fill(); c.stroke();
+
+    // 悬停读数
+    if (this.hoverX != null && this.hoverX >= pad.l) {
+      const d = Math.max(0, Math.min(r.length, ((this.hoverX - pad.l) / (W - pad.l - pad.r)) * r.length));
+      const h = r.at(d);
+      c.strokeStyle = 'rgba(255,255,255,.55)'; c.lineWidth = 1;
+      c.beginPath(); c.moveTo(Math.round(X(d)) + 0.5, pad.t); c.lineTo(Math.round(X(d)) + 0.5, base); c.stroke();
+      this.tip.innerHTML = `<b>${(d / 1000).toFixed(2)} km</b><span>${Math.round(h.ele)} m</span><span style="color:${gradeColor(h.grade)}">${h.grade.toFixed(1)}%</span>`;
+      const tx = Math.min(Math.max(X(d) - 60, 4), W - 124);
+      this.tip.style.transform = `translate(${tx}px, 0)`;
+      this.tip.classList.add('show');
+    }
+  }
+}
+
+function niceStep(raw) {
+  const p = 10 ** Math.floor(Math.log10(raw));
+  const n = raw / p;
+  return (n < 1.5 ? 1 : n < 3.5 ? 2 : n < 7.5 ? 5 : 10) * p;
+}
