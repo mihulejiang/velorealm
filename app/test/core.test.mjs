@@ -284,3 +284,30 @@ test('历史记录可还原为可导出的骑行（FIT 与 TCX）', async () => 
   assert.equal(rideToFit(back).length, rideToFit(r).length);
   assert.match(back.toTcx(), /<ns3:Watts>220<\/ns3:Watts>/);
 });
+
+test('环线多圈：点位接续、按圈计时、id 带圈数', async () => {
+  const { isLoopRoute, repeatRouteJson } = await import('../js/ride.js');
+  const data = [];
+  for (let d = 0; d <= 1000; d += 10) { const a = (d / 1000) * 2 * Math.PI; data.push([d, 40 + 0.0015 * Math.sin(a), 116 + 0.0015 * (1 - Math.cos(a)), 100 + 5 * Math.sin(a), 0]); }
+  const json = { id: 'ring', name: '小环', type: 'loop', points: { fields: ['d', 'lat', 'lon', 'ele', 'grade'], data },
+    segments: [{ id: 'lap', name: '一圈', timed: true, start_m: 0, end_m: 1000 }] };
+  assert.ok(isLoopRoute(json));
+  assert.ok(!isLoopRoute({ ...json, type: 'climb', points: { ...json.points, data: data.slice(0, 50) } }), '起终点远离不算环线');
+  assert.equal(repeatRouteJson(json, 1), json);
+  const r3 = repeatRouteJson(json, 3);
+  assert.equal(r3.id, 'ring@3');
+  assert.equal(r3.base_id, 'ring');
+  assert.equal(r3.points.data.length, data.length * 3 - 2);
+  const route = new Route(r3);
+  assert.equal(route.length, 3000);
+  for (let i = 1; i < route.d.length; i++) assert.ok(route.d[i] > route.d[i - 1], `距离严格递增 @${i}`);
+  assert.deepEqual(route.segments.map((s) => [s.id, s.name, s.start_m, s.end_m]), [['lap1', '第 1 圈', 0, 1000], ['lap2', '第 2 圈', 1000, 2000], ['lap3', '第 3 圈', 2000, 3000]]);
+  assert.ok(Math.abs(route.at(1250).ele - route.at(250).ele) < 1e-9, '第二圈海拔与第一圈一致');
+  const ride = new Ride(route);
+  ride.setInput({ power: 250 });
+  let g = 0;
+  while (!ride.finished && g++ < 100000) ride.update(0.1);
+  const laps = ['lap1', 'lap2', 'lap3'].map((id) => ride.segmentResult(id));
+  assert.ok(laps.every((l) => l?.done));
+  assert.ok(Math.abs(laps[2].time - laps[1].time) < 1, '稳态后两圈用时接近');
+});

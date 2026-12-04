@@ -38,6 +38,44 @@ export class Route {
   }
 }
 
+/** 环线：类型为 loop，或起终点相距 150 m 以内 */
+export function isLoopRoute(json) {
+  const f = json.points.fields, data = json.points.data;
+  const iLat = f.indexOf('lat'), iLon = f.indexOf('lon');
+  const a = data[0], b = data[data.length - 1];
+  const dy = (b[iLat] - a[iLat]) * 111320, dx = (b[iLon] - a[iLon]) * 111320 * Math.cos((a[iLat] * Math.PI) / 180);
+  return json.type === 'loop' || Math.hypot(dx, dy) < 150;
+}
+
+/**
+ * 环线重复 n 圈：点位按圈接续（后续每圈去掉与上一圈终点重合的首点），
+ * 原有分段按圈复制；整圈只有一个分段时直接命名为“第 k 圈”。id 变为 `<id>@<n>`。
+ */
+export function repeatRouteJson(json, n) {
+  if (!(n > 1)) return json;
+  const f = json.points.fields, iD = f.indexOf('d');
+  const data = json.points.data, L = data[data.length - 1][iD];
+  const out = [];
+  for (let k = 0; k < n; k++) {
+    for (let i = k ? 1 : 0; i < data.length; i++) {
+      const row = data[i].slice();
+      row[iD] = Math.round((row[iD] + k * L) * 10) / 10;
+      out.push(row);
+    }
+  }
+  const segs = json.segments || [];
+  const whole = segs.length === 1 && segs[0].start_m <= 1 && segs[0].end_m >= L - 1;
+  const segments = [];
+  for (let k = 0; k < n; k++) {
+    for (const s of segs) {
+      segments.push({ ...s, id: `${s.id}${k + 1}`, name: whole ? `第 ${k + 1} 圈` : `第 ${k + 1} 圈 · ${s.name}`,
+        start_m: s.start_m + k * L, end_m: s.end_m + k * L });
+    }
+  }
+  return { ...json, id: `${json.id}@${n}`, base_id: json.id, laps: n, name: `${json.name} ×${n} 圈`,
+    points: { ...json.points, data: out }, segments };
+}
+
 /**
  * 发给骑行台的坡度：实际坡度 × 难度系数（下坡再乘下坡系数），限制在骑行台常见范围内。
  * 下坡系数 0 表示下坡时骑行台按平路给阻力（部分骑行台不支持负坡度或下坡体感过空）。

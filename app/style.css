@@ -109,6 +109,7 @@ b { font-weight: 600; font-variant-numeric: tabular-nums; }
 .field-head b { color: var(--glass-primary-text); }
 .field.row { display: flex; justify-content: space-between; align-items: center; color: var(--glass-muted); font-size: 12px; }
 .field.grid2 { display: grid; grid-template-columns: 1fr; gap: 8px; }
+.field.grid2 .row.disabled { opacity: .4; }
 .field.grid2 .row { display: flex; justify-content: space-between; align-items: center; color: var(--glass-muted); font-size: 12px; }
 .zone { font-size: 11px; font-weight: 600; letter-spacing: .04em; padding: 1px 6px; border-radius: 6px; margin-left: 8px; align-self: center; color: #111311; background: var(--zc, #9ca3af); transition: background-color .3s var(--ease-out); }
 .zone:empty { display: none; }

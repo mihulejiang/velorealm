@@ -1,5 +1,5 @@
 import { FtmsTrainer, HeartRateMonitor, SimulatedTrainer, bluetoothAvailable } from './devices.js';
-import { Route, Ride, trainerGrade, powerZone } from './ride.js';
+import { Route, Ride, trainerGrade, powerZone, isLoopRoute, repeatRouteJson } from './ride.js';
 import { RideMap, BASEMAPS, gradeColor } from './map3d.js';
 import { Profile } from './profile.js';
 import { icon } from './icons.js';
@@ -19,7 +19,7 @@ const fmtTime = (s) => {
   return (h ? `${h}:${String(m).padStart(2, '0')}` : `${m}`) + `:${String(x).padStart(2, '0')}`;
 };
 
-const settings = { difficulty: 50, descent: 100, riderKg: 70, bikeKg: 8, ftp: 200, autoPause: true, ghost: true, routeId: null, basemap: 'satellite', terrain: true, camera: 'chase',
+const settings = { difficulty: 50, descent: 100, riderKg: 70, bikeKg: 8, ftp: 200, autoPause: true, ghost: true, laps: {}, routeId: null, basemap: 'satellite', terrain: true, camera: 'chase',
   ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') };
 const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
 
@@ -153,7 +153,19 @@ async function loadIndex() {
 
 async function loadRoute(entry) {
   const json = await (await fetch(`${ROUTES_BASE}${entry.path}`, { cache: 'no-store' })).json();
-  state.route = new Route(json);
+  state.entry = entry;
+  state.baseJson = json;
+  await applyRoute();
+}
+
+/** 按当前圈数（环线）生成路线并装载 */
+async function applyRoute() {
+  const json = state.baseJson, loop = isLoopRoute(json);
+  const laps = loop ? Math.max(1, Math.min(20, settings.laps?.[json.id] || 1)) : 1;
+  $('lapsRow').classList.toggle('disabled', !loop);
+  $('laps').disabled = !loop;
+  $('laps').value = laps;
+  state.route = new Route(repeatRouteJson(json, laps));
   const cg = [0];
   for (let i = 1; i < state.route.ele.length; i++) cg.push(cg[i - 1] + Math.max(0, state.route.ele[i] - state.route.ele[i - 1]));
   state.cumGain = cg;
@@ -374,7 +386,8 @@ function renderAhead(d) {
 
 function renderSegment(d) {
   const ride = state.ride, pill = $('segPill');
-  const seg = state.route.segments.find((s) => s.timed && d >= s.start_m - 400 && d < s.end_m + 600);
+  const segs = state.route.segments.filter((s) => s.timed);
+  const seg = segs.find((s) => d >= s.start_m && d < s.end_m) || segs.find((s) => d >= s.start_m - 400 && d < s.end_m + 600);
   if (!seg) { pill.classList.remove('show'); return; }
   const r = ride.segmentResult(seg.id);
   setText('segName', seg.name || seg.id);
@@ -454,7 +467,8 @@ addEventListener('pagehide', persist);
 async function boot() {
   const snap = await loadRide().catch((e) => { log('err', `读取骑行存档失败：${e.message}`); return null; });
   await loadIndex();
-  const entry = snap?.started && state.routeList.find((r) => r.id === snap.routeId);
+  const baseId = snap?.routeId?.split('@')[0];
+  const entry = snap?.started && state.routeList.find((r) => r.id === baseId);
   if (!entry) { if (snap) forget(); return; }
   state.pendingSnap = snap;
   const done = snap.finished ? '已完成，尚未导出' : `骑到 ${(snap.dist / 1000).toFixed(2)} km`;
@@ -469,8 +483,11 @@ async function resumeSaved() {
   state.pendingSnap = null;
   if (!snap) return;
   if (state.route?.id !== snap.routeId) {
-    const entry = state.routeList.find((r) => r.id === snap.routeId);
-    settings.routeId = entry.id; saveSettings();
+    const [baseId, laps] = snap.routeId.split('@');
+    const entry = state.routeList.find((r) => r.id === baseId);
+    settings.routeId = entry.id;
+    settings.laps = { ...settings.laps, [baseId]: Number(laps) || 1 };
+    saveSettings();
     $('routeSel').value = entry.id;
     await loadRoute(entry);
   }
@@ -554,6 +571,17 @@ function setDescent(v) {
   saveSettings();
 }
 $('descent').oninput = (e) => setDescent(Number(e.target.value));
+$('laps').onchange = async (e) => {
+  const n = Math.max(1, Math.min(20, Math.round(Number(e.target.value)) || 1));
+  const id = state.baseJson?.id;
+  if (!id) return;
+  if (state.ride?.started && !state.ride.finished && !confirm('修改圈数会重新开始当前骑行，继续？')) { e.target.value = settings.laps?.[id] || 1; return; }
+  settings.laps = { ...settings.laps, [id]: n };
+  saveSettings();
+  await applyRoute();
+  toast(n > 1 ? `已设为 ${n} 圈，共 ${(state.route.length / 1000).toFixed(1)} km` : '已设为 1 圈');
+};
+
 $('ghostOn').checked = settings.ghost;
 $('ghostOn').onchange = (e) => { settings.ghost = e.target.checked; saveSettings(); loadBests(); };
 
