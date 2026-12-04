@@ -7,6 +7,7 @@ import {
 } from '../js/ftms-codec.js';
 import { steadySpeed, step, DEFAULTS } from '../js/physics.js';
 import { Route, Ride, trainerGrade } from '../js/ride.js';
+import { rideToFit, fitCrc } from '../js/fit.js';
 
 const dv = (...bytes) => new DataView(new Uint8Array(bytes).buffer);
 
@@ -144,4 +145,63 @@ test('Ride 快照：序列化后恢复，继续骑完结果与不中断一致', 
   assert.ok(Math.abs(a.segmentResult('climb').time - b.segmentResult('climb').time) < 1e-6);
   assert.ok(b.startWall instanceof Date && !Number.isNaN(b.startWall.getTime()));
   assert.throws(() => Ride.restore(new Route({ ...syntheticRoute().json, id: 'other' }), b.snapshot()), /不匹配/);
+});
+
+/** 极简 FIT 遍历：返回 [{global, fields: {num: value}}]（只支持本编码器用到的定长基础类型） */
+function walkFit(bytes) {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const hs = dv.getUint8(0), size = dv.getUint32(4, true);
+  const defs = {}, out = [];
+  let o = hs;
+  while (o < hs + size) {
+    const h = dv.getUint8(o++), local = h & 0xf;
+    if (h & 0x40) {
+      const global = dv.getUint16(o + 2, true), n = dv.getUint8(o + 4); o += 5;
+      const fields = [];
+      for (let i = 0; i < n; i++, o += 3) fields.push([dv.getUint8(o), dv.getUint8(o + 1), dv.getUint8(o + 2)]);
+      defs[local] = { global, fields };
+    } else {
+      const d = defs[local], f = {};
+      for (const [num, sz, bt] of d.fields) {
+        f[num] = sz === 1 ? dv.getUint8(o) : sz === 2 ? dv.getUint16(o, true) : bt === 0x85 ? dv.getInt32(o, true) : dv.getUint32(o, true);
+        o += sz;
+      }
+      out.push({ global: d.global, fields: f });
+    }
+  }
+  return out;
+}
+
+test('FIT 导出：文件头、CRC、消息结构与关键字段', () => {
+  const ride = new Ride(syntheticRoute());
+  ride.setInput({ power: 250, cadence: 90, heartRate: 150 });
+  let guard = 0;
+  while (!ride.finished && guard++ < 100000) ride.update(0.1);
+  ride.startWall = new Date('2026-12-04T08:00:00Z');
+  const fit = rideToFit(ride);
+  const dv = new DataView(fit.buffer);
+  assert.equal(dv.getUint8(0), 14);
+  assert.equal(String.fromCharCode(...fit.subarray(8, 12)), '.FIT');
+  assert.equal(dv.getUint32(4, true), fit.length - 16);
+  assert.equal(fitCrc(fit.subarray(0, 12)), dv.getUint16(12, true), '文件头 CRC');
+  assert.equal(fitCrc(fit), 0, '整文件 CRC（含末尾 CRC）应为 0');
+
+  const msgs = walkFit(fit);
+  const by = (g) => msgs.filter((m) => m.global === g);
+  assert.deepEqual([0, 21, 20, 19, 18, 34].map((g) => by(g).length), [1, 2, ride.samples.length, 1, 1, 1]);
+  const FIT_EPOCH = 631065600, t0 = Date.parse('2026-12-04T08:00:00Z') / 1000 - FIT_EPOCH;
+  const recs = by(20);
+  assert.equal(recs[0].fields[253], t0);
+  assert.equal(recs.at(-1).fields[5], Math.round(ride.dist * 100), '末点距离 cm');
+  assert.ok(Math.abs(recs[10].fields[0] / (2 ** 31 / 180) - ride.samples[10].lat) < 1e-6, '纬度半圆单位');
+  assert.equal(recs[10].fields[7], 250);
+  assert.equal(recs[10].fields[3], 150);
+  const ses = by(18)[0].fields;
+  assert.equal(ses[5], 2, 'sport=cycling');
+  assert.equal(ses[6], 58, 'sub_sport=virtual_activity');
+  assert.equal(ses[9], Math.round(ride.dist * 100));
+  assert.equal(ses[7], Math.round(ride.elapsed * 1000));
+  assert.equal(ses[20], 250);
+  assert.ok(Math.abs(ses[22] - 50) <= 1, `总爬升 ${ses[22]} m`);
+  assert.throws(() => rideToFit(new Ride(syntheticRoute())), /没有记录点/);
 });

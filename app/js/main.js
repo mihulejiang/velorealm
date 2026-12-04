@@ -4,6 +4,7 @@ import { RideMap, BASEMAPS, gradeColor } from './map3d.js';
 import { Profile } from './profile.js';
 import { icon } from './icons.js';
 import { saveRide, loadRide, clearRide } from './store.js';
+import { rideToFit } from './fit.js';
 
 const $ = (id) => document.getElementById(id);
 const ROUTES_BASE = '../routes/';
@@ -82,7 +83,8 @@ $('dialog').addEventListener('click', (e) => {
   const act = e.target.closest('[data-act]')?.dataset.act;
   if (act === 'trainer') $('btnTrainer').click();
   else if (act === 'sim') $('btnSim').click();
-  else if (act === 'export') exportTcx();
+  else if (act === 'export') exportRide('fit');
+  else if (act === 'export-tcx') exportRide('tcx');
   else if (act === 'again') resetRide();
   else if (act === 'resume') resumeSaved();
   else if (act === 'discard') discardSaved();
@@ -366,20 +368,25 @@ function onFinish() {
       <div><span class="eyebrow">距离</span><b>${(ride.dist / 1000).toFixed(2)}<em>km</em></b></div>
       ${segs}
     </div>
-    <div class="actions"><button class="btn primary" data-act="export"><span data-icon="download"></span>导出 TCX</button><button class="btn" data-act="again"><span data-icon="rotate-ccw"></span>再骑一次</button></div>`);
+    <div class="actions"><button class="btn primary" data-act="export"><span data-icon="download"></span>导出 FIT</button><button class="btn" data-act="export-tcx">TCX</button><button class="btn" data-act="again"><span data-icon="rotate-ccw"></span>再骑一次</button></div>`);
   log('info', `完成：用时 ${fmtTime(ride.elapsed)}，均功 ${Math.round(ride.avgPower || 0)} W`);
   persist();
   keepAwake(false);
 }
 
-function exportTcx() {
+function exportRide(kind) {
   const ride = state.ride;
   if (!ride?.samples.length) { toast('还没有骑行数据', 'warn'); return; }
-  const blob = new Blob([ride.toTcx()], { type: 'application/vnd.garmin.tcx+xml' });
+  let blob;
+  try {
+    blob = kind === 'fit'
+      ? new Blob([rideToFit(ride)], { type: 'application/vnd.ant.fit' })
+      : new Blob([ride.toTcx()], { type: 'application/vnd.garmin.tcx+xml' });
+  } catch (e) { log('err', `导出失败：${e.message}`); toast(`导出失败：${e.message}`, 'err', 5000); return; }
   const a = document.createElement('a');
   const stamp = new Date(ride.startWall ?? Date.now()).toISOString().slice(0, 16).replace(/[-:T]/g, '');
   a.href = URL.createObjectURL(blob);
-  a.download = `velorealm-${state.route.id}-${stamp}.tcx`;
+  a.download = `velorealm-${state.route.id}-${stamp}.${kind}`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
   toast(`已导出 ${a.download}`);
@@ -481,7 +488,7 @@ function togglePause() {
 }
 
 $('btnPause').onclick = togglePause;
-$('btnExport').onclick = exportTcx;
+$('btnExport').onclick = () => exportRide('fit');
 $('btnReset').onclick = resetRide;
 $('difficulty').oninput = (e) => setDifficulty(Number(e.target.value));
 $('riderKg').value = settings.riderKg;
