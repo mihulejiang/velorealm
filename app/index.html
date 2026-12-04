@@ -47,9 +47,16 @@
         <input id="difficulty" type="range" min="0" max="100" step="10" value="50">
         <p class="hint">发给骑行台的坡度 = 实际坡度 × 难度。快捷键 <kbd>-</kbd> <kbd>=</kbd></p>
       </div>
-      <div class="field row">
-        <span>体重</span>
-        <span class="num-input"><input id="riderKg" type="number" min="30" max="150" value="70"><em>kg</em></span>
+      <div class="field">
+        <div class="field-head"><span>下坡阻力</span><b id="descentVal">100%</b></div>
+        <input id="descent" type="range" min="0" max="100" step="10" value="100">
+        <p class="hint">下坡时再乘这个系数；0% 即下坡按平路给阻力</p>
+      </div>
+      <div class="field grid2">
+        <label class="row"><span>体重</span><span class="num-input"><input id="riderKg" type="number" min="30" max="150" value="70"><em>kg</em></span></label>
+        <label class="row"><span>车重</span><span class="num-input"><input id="bikeKg" type="number" min="3" max="30" step="0.5" value="8"><em>kg</em></span></label>
+        <label class="row"><span>FTP</span><span class="num-input"><input id="ftp" type="number" min="50" max="600" value="200"><em>W</em></span></label>
+        <label class="row"><span>自动暂停（停踩且停下时停表）</span><input id="autoPause" type="checkbox" checked></label>
       </div>
       <button class="menu-item" id="btnLog"><span data-icon="terminal"></span>设备日志</button>
     </div>
@@ -65,7 +72,7 @@
 <!-- 左：输出指标 -->
 <section class="card metrics glass" id="metrics">
   <div class="eyebrow">功率</div>
-  <div class="hero"><span id="mPower">0</span><span class="unit">W</span></div>
+  <div class="hero"><span id="mPower">0</span><span class="unit">W</span><span class="zone" id="mZone" title="功率区间（按 FTP）"></span></div>
   <div class="sub"><span id="mWkg">0.0</span><span class="unit">W/kg</span><span class="sep">·</span><span class="unit">均</span><span id="mAvgP">0</span><span class="unit">W</span></div>
   <div class="kpis">
     <div class="kpi"><span class="eyebrow"><i class="swatch cad"></i>踏频</span><span><b id="mCad">0</b><em>rpm</em></span></div>
@@ -102,7 +109,7 @@
     <div class="profile-tip" id="profileTip"></div>
   </div>
   <div class="totals">
-    <div><span class="eyebrow">用时</span><b id="tTime">0:00</b></div>
+    <div><span class="eyebrow" id="tTimeLbl">用时</span><b id="tTime">0:00</b></div>
     <div><span class="eyebrow">距离</span><b><span id="tDist">0.00</span><em>km</em></b></div>
     <div><span class="eyebrow">爬升</span><b><span id="tGain">0</span><em>m</em></b></div>
     <div><span class="eyebrow">进度</span><b><span id="tPct">0</span><em>%</em></b></div>

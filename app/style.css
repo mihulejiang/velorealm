@@ -108,6 +108,12 @@ b { font-weight: 600; font-variant-numeric: tabular-nums; }
 .field-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; color: var(--glass-muted); font-size: 12px; }
 .field-head b { color: var(--glass-primary-text); }
 .field.row { display: flex; justify-content: space-between; align-items: center; color: var(--glass-muted); font-size: 12px; }
+.field.grid2 { display: grid; grid-template-columns: 1fr; gap: 8px; }
+.field.grid2 .row { display: flex; justify-content: space-between; align-items: center; color: var(--glass-muted); font-size: 12px; }
+.zone { font-size: 11px; font-weight: 600; letter-spacing: .04em; padding: 1px 6px; border-radius: 6px; margin-left: 8px; align-self: center; color: #111311; background: var(--zc, #9ca3af); transition: background-color .3s var(--ease-out); }
+.zone:empty { display: none; }
+.field input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--primary); }
+#tTimeLbl.paused { color: var(--warning); }
 .hint { margin: 6px 0 0; font-size: 11px; color: var(--glass-muted); opacity: .8; }
 .num-input { display: inline-flex; align-items: center; gap: 4px; padding: 0 8px; height: 28px; border-radius: var(--radius-input); background: rgba(0,0,0,.3); border: 1px solid var(--glass-border); }
 .num-input input { width: 44px; background: none; border: 0; outline: 0; text-align: right; font-variant-numeric: tabular-nums; }

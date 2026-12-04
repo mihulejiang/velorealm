@@ -3,6 +3,7 @@ import { step, DEFAULTS } from './physics.js';
 
 export const TRAINER_GRADE_MIN = -10;
 export const TRAINER_GRADE_MAX = 20;
+export const AUTO_PAUSE_SPEED = 0.5; // m/s，约 1.8 km/h
 
 export class Route {
   constructor(json) {
@@ -37,10 +38,29 @@ export class Route {
   }
 }
 
-/** 发给骑行台的坡度：实际坡度 × 难度系数，限制在骑行台常见范围内 */
-export function trainerGrade(realGrade, difficulty) {
-  const g = realGrade * difficulty;
-  return Math.max(TRAINER_GRADE_MIN, Math.min(TRAINER_GRADE_MAX, Math.round(g * 10) / 10));
+/**
+ * 发给骑行台的坡度：实际坡度 × 难度系数（下坡再乘下坡系数），限制在骑行台常见范围内。
+ * 下坡系数 0 表示下坡时骑行台按平路给阻力（部分骑行台不支持负坡度或下坡体感过空）。
+ */
+export function trainerGrade(realGrade, difficulty, descent = 1) {
+  const g = realGrade * difficulty * (realGrade < 0 ? descent : 1);
+  return Math.max(TRAINER_GRADE_MIN, Math.min(TRAINER_GRADE_MAX, Math.round(g * 10) / 10)) + 0; // + 0：把 -0 规整为 0
+}
+
+/** 功率区间（Coggan 7 区，按 FTP 百分比） */
+export const POWER_ZONES = [
+  { z: 1, name: '恢复', max: 0.55, color: '#9ca3af' },
+  { z: 2, name: '耐力', max: 0.75, color: '#378add' },
+  { z: 3, name: '节奏', max: 0.90, color: '#22c55e' },
+  { z: 4, name: '阈值', max: 1.05, color: '#eab308' },
+  { z: 5, name: '最大摄氧', max: 1.20, color: '#f97316' },
+  { z: 6, name: '无氧', max: 1.50, color: '#ef4444' },
+  { z: 7, name: '神经肌肉', max: Infinity, color: '#a855f7' },
+];
+export function powerZone(watts, ftp) {
+  if (!(ftp > 0) || !(watts > 0)) return null;
+  const r = watts / ftp;
+  return POWER_ZONES.find((z) => r <= z.max);
 }
 
 export class Ride {
@@ -59,6 +79,8 @@ export class Ride {
     this.segmentTimes = {}; // id -> { start, end }
     this.input = { power: 0, cadence: 0, heartRate: null };
     this.energyJ = 0;
+    this.autoPause = true; // 不踩且几乎停下时停表、不记录
+    this.autoPaused = false;
   }
 
   setInput(partial) { Object.assign(this.input, partial); }
@@ -72,6 +94,12 @@ export class Ride {
     if (!this.started) {
       if (power > 0) { this.started = true; this.startWall = new Date(); } else return;
     }
+    if (this.autoPause && !(power > 0) && this.speed < AUTO_PAUSE_SPEED) {
+      this.speed = 0;
+      this.autoPaused = true;
+      return;
+    }
+    this.autoPaused = false;
     this.elapsed += dt;
     const pos = this.route.at(this.dist);
     this.speed = step(this.speed, power, pos.grade, pos.ele, dt, this.rider);

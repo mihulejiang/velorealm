@@ -1,5 +1,5 @@
 import { FtmsTrainer, HeartRateMonitor, SimulatedTrainer, bluetoothAvailable } from './devices.js';
-import { Route, Ride, trainerGrade } from './ride.js';
+import { Route, Ride, trainerGrade, powerZone } from './ride.js';
 import { RideMap, BASEMAPS, gradeColor } from './map3d.js';
 import { Profile } from './profile.js';
 import { icon } from './icons.js';
@@ -18,7 +18,7 @@ const fmtTime = (s) => {
   return (h ? `${h}:${String(m).padStart(2, '0')}` : `${m}`) + `:${String(x).padStart(2, '0')}`;
 };
 
-const settings = { difficulty: 50, riderKg: 70, routeId: null, basemap: 'satellite', terrain: true, camera: 'chase',
+const settings = { difficulty: 50, descent: 100, riderKg: 70, bikeKg: 8, ftp: 200, autoPause: true, routeId: null, basemap: 'satellite', terrain: true, camera: 'chase',
   ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') };
 const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
 
@@ -163,7 +163,8 @@ async function loadRoute(entry) {
 function resetRide() {
   if (!state.route) return;
   if (state.ride?.started) { forget(); keepAwake(false); } // 主动重新开始：丢弃旧存档
-  state.ride = new Ride(state.route, { riderKg: settings.riderKg });
+  state.ride = new Ride(state.route, riderParams());
+  state.ride.autoPause = settings.autoPause;
   Object.assign(state, { lastSent: null, lastSentAt: 0, paused: false, startShown: false, finishShown: false });
   setIcon($('btnPause').firstElementChild, 'pause');
   Object.values(tw).forEach((t) => { t.v = 0; });
@@ -244,7 +245,7 @@ $('btnSim').onclick = () => connectTrainer('sim');
 function sendGrade(now) {
   const t = state.trainer;
   if (!t || t.state !== 'connected' || state.sending) return;
-  const g = trainerGrade(state.ride.position.grade, settings.difficulty / 100);
+  const g = trainerGrade(state.ride.position.grade, settings.difficulty / 100, settings.descent / 100);
   if ((g !== state.lastSent && now - state.lastSentAt >= 500) || now - state.lastSentAt >= 3000) {
     state.sending = true;
     state.lastSent = g; state.lastSentAt = now;
@@ -301,6 +302,9 @@ function render(d, dt, now) {
   const power = ease('power', inp.power || 0, dt);
   setText('mPower', String(Math.round(power)));
   setText('mWkg', (power / settings.riderKg).toFixed(1));
+  const zone = powerZone(power, settings.ftp);
+  setText('mZone', zone ? `Z${zone.z}` : '');
+  if (zone) { $('mZone').style.setProperty('--zc', zone.color); $('mZone').title = `${zone.name}（${Math.round((power / settings.ftp) * 100)}% FTP）`; }
   setText('mAvgP', String(Math.round(ride.avgPower || 0)));
   setText('mCad', String(Math.round(ease('cad', inp.cadence || 0, dt))));
   setText('mHr', inp.heartRate ? String(Math.round(ease('hr', inp.heartRate, dt))) : '--');
@@ -315,6 +319,9 @@ function render(d, dt, now) {
   setText('rKm', ((route.length - d) / 1000).toFixed(2));
   setText('rUp', String(Math.round(state.cumGain.at(-1) - state.cumGain[gi])));
   setText('tTime', fmtTime(ride.elapsed));
+  const ap = ride.started && !ride.finished && ride.autoPaused;
+  setText('tTimeLbl', ap ? '已自动暂停' : '用时');
+  $('tTimeLbl').classList.toggle('paused', ap);
   setText('tDist', (d / 1000).toFixed(2));
   setText('tGain', String(Math.round(state.cumGain[gi])));
   const pct = (d / route.length) * 100;
@@ -430,7 +437,7 @@ async function resumeSaved() {
     $('routeSel').value = entry.id;
     await loadRoute(entry);
   }
-  try { state.ride = Ride.restore(state.route, snap); } catch (e) {
+  try { state.ride = Ride.restore(state.route, snap); state.ride.autoPause = settings.autoPause; } catch (e) {
     log('err', `恢复失败：${e.message}`); toast(`恢复失败：${e.message}`, 'err', 5000); return;
   }
   Object.assign(state, { startShown: true, finishShown: snap.finished, lastSent: null, lastSentAt: 0 });
@@ -491,13 +498,27 @@ $('btnPause').onclick = togglePause;
 $('btnExport').onclick = () => exportRide('fit');
 $('btnReset').onclick = resetRide;
 $('difficulty').oninput = (e) => setDifficulty(Number(e.target.value));
-$('riderKg').value = settings.riderKg;
-$('riderKg').onchange = (e) => {
-  settings.riderKg = Math.max(30, Math.min(150, Number(e.target.value) || 70));
-  e.target.value = settings.riderKg;
+function riderParams() { return { riderKg: settings.riderKg, bikeKg: settings.bikeKg }; }
+// 数值设置：范围钳制、保存；体重和车重立即作用于当前骑行
+[['riderKg', 30, 150, 70], ['bikeKg', 3, 30, 8], ['ftp', 50, 600, 200]].forEach(([id, lo, hi, def]) => {
+  $(id).value = settings[id];
+  $(id).onchange = (e) => {
+    settings[id] = Math.max(lo, Math.min(hi, Number(e.target.value) || def));
+    e.target.value = settings[id];
+    saveSettings();
+    if (state.ride) Object.assign(state.ride.rider, riderParams());
+  };
+});
+function setDescent(v) {
+  settings.descent = Math.max(0, Math.min(100, v));
+  $('descent').value = settings.descent;
+  $('descent').style.setProperty('--fill', `${settings.descent}%`);
+  $('descentVal').textContent = `${settings.descent}%`;
   saveSettings();
-  if (state.ride) state.ride.rider.riderKg = settings.riderKg;
-};
+}
+$('descent').oninput = (e) => setDescent(Number(e.target.value));
+$('autoPause').checked = settings.autoPause;
+$('autoPause').onchange = (e) => { settings.autoPause = e.target.checked; saveSettings(); if (state.ride) state.ride.autoPause = settings.autoPause; };
 addEventListener('keydown', (e) => { // 捕获阶段，避免被地图拦截方向键
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
   const sim = state.trainer?.kind === 'sim' ? state.trainer : null;
@@ -512,6 +533,7 @@ addEventListener('keydown', (e) => { // 捕获阶段，避免被地图拦截方�
 
 hydrateIcons();
 setDifficulty(settings.difficulty);
+setDescent(settings.descent);
 boot();
 requestAnimationFrame(frame);
 window.__velorealm = { state, rideMap, profile }; // 调试用

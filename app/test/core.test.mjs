@@ -6,7 +6,7 @@ import {
   encodeIndoorBikeData, parseControlResponse, parseFeature, parseHeartRate, parsePowerRange, hex,
 } from '../js/ftms-codec.js';
 import { steadySpeed, step, DEFAULTS } from '../js/physics.js';
-import { Route, Ride, trainerGrade } from '../js/ride.js';
+import { Route, Ride, trainerGrade, powerZone } from '../js/ride.js';
 import { rideToFit, fitCrc } from '../js/fit.js';
 
 const dv = (...bytes) => new DataView(new Uint8Array(bytes).buffer);
@@ -204,4 +204,38 @@ test('FIT 导出：文件头、CRC、消息结构与关键字段', () => {
   assert.equal(ses[20], 250);
   assert.ok(Math.abs(ses[22] - 50) <= 1, `总爬升 ${ses[22]} m`);
   assert.throws(() => rideToFit(new Ride(syntheticRoute())), /没有记录点/);
+});
+
+test('下坡系数与功率区间', () => {
+  assert.equal(trainerGrade(-6, 1), -6, '默认下坡不打折');
+  assert.equal(trainerGrade(-6, 0.5, 0), 0, '下坡系数 0 → 平路');
+  assert.equal(trainerGrade(-6, 0.5, 0.5), -1.5);
+  assert.equal(trainerGrade(6, 0.5, 0), 3, '上坡不受下坡系数影响');
+  assert.equal(powerZone(0, 250), null);
+  assert.equal(powerZone(100, 0), null);
+  assert.deepEqual([130, 180, 220, 250, 290, 360, 400].map((w) => powerZone(w, 250).z), [1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(powerZone(137.5, 250).z, 1, '55% 属于 Z1 上界');
+});
+
+test('自动暂停：停踩滑行到几乎静止后停表，再踩恢复；关闭后照常计时', () => {
+  const run = (auto) => {
+    const ride = new Ride(syntheticRoute());
+    ride.autoPause = auto;
+    ride.setInput({ power: 200 });
+    for (let i = 0; i < 300; i++) ride.update(0.1); // 30 s 平路
+    ride.setInput({ power: 0 });
+    for (let i = 0; i < 1200; i++) ride.update(0.1); // 停踩 120 s
+    const mid = { elapsed: ride.elapsed, paused: ride.autoPaused, n: ride.samples.length, dist: ride.dist };
+    ride.setInput({ power: 200 });
+    for (let i = 0; i < 50; i++) ride.update(0.1);
+    return { mid, ride };
+  };
+  const a = run(true);
+  assert.ok(a.mid.paused, '应进入自动暂停');
+  assert.ok(a.mid.elapsed < 145, `滑行段计入、静止段不计（不暂停会是 150 s）：${a.mid.elapsed.toFixed(1)} s`);
+  assert.ok(a.mid.elapsed > 31, '滑行仍计时');
+  assert.ok(Math.abs(a.mid.n - a.mid.elapsed) <= 2, '暂停期间不记录');
+  assert.ok(!a.ride.autoPaused && a.ride.dist > a.mid.dist, '再踩恢复前进');
+  const b = run(false);
+  assert.ok(Math.abs(b.mid.elapsed - 150) < 0.5, '关闭自动暂停则一直计时');
 });
