@@ -311,3 +311,44 @@ test('环线多圈：点位接续、按圈计时、id 带圈数', async () => {
   assert.ok(laps.every((l) => l?.done));
   assert.ok(Math.abs(laps[2].time - laps[1].time) < 1, '稳态后两圈用时接近');
 });
+
+test('GPX 导入：与 Python 流程结果一致、无高程时取地形、路线点与环线识别', async () => {
+  const { buildRouteFromGpx, parseGpx, gaussianSmooth, grades } = await import('../js/route-build.js');
+  const { readFileSync } = await import('node:fs');
+  const gpx = readFileSync(new URL('../../routes/jietaisi/route.gpx', import.meta.url), 'utf8');
+  const ref = JSON.parse(readFileSync(new URL('../../routes/jietaisi/route.json', import.meta.url), 'utf8'));
+  const j = await buildRouteFromGpx(gpx);
+  assert.equal(j.schema, 'velorealm.route/1');
+  assert.ok(Math.abs(j.summary.length_m - ref.summary.length_m) < 15, `长度 ${j.summary.length_m} vs ${ref.summary.length_m}`);
+  // 输入已平滑过，再平滑一次爬升略降，应在 5% 以内
+  assert.ok(Math.abs(j.summary.gain_m - ref.summary.gain_m) / ref.summary.gain_m < 0.05, `爬升 ${j.summary.gain_m} vs ${ref.summary.gain_m}`);
+  assert.equal(j.processing.elevation, 'GPX 自带高程');
+  assert.equal(j.type, 'custom');
+  const route = new Route(j);
+  for (let i = 1; i < route.d.length; i++) assert.ok(route.d[i] > route.d[i - 1]);
+
+  // 无高程：没有地形函数报错；有则调用
+  const noEle = gpx.replace(/<ele>[^<]*<\/ele>/g, '');
+  await assert.rejects(buildRouteFromGpx(noEle), /没有高程/);
+  let called = 0;
+  const j2 = await buildRouteFromGpx(noEle, { demElevation: async (pts) => { called = pts.length; return pts.map((_, i) => 100 + i * 0.3); } });
+  assert.ok(called > 600);
+  assert.equal(j2.processing.elevation, 'Terrarium z14 地形瓦片');
+  assert.ok(Math.abs(j2.points.data[300][4] - 3) < 0.2, '均匀 3% 坡');
+
+  // rtept、CDATA 名称、环线、缺失高程插补
+  const ring = [];
+  for (let k = 0; k <= 60; k++) { const a = (k / 60) * 2 * Math.PI; ring.push(`<rtept lat="${40 + 0.004 * Math.sin(a)}" lon="${116 + 0.005 * (1 - Math.cos(a))}">${k % 7 ? `<ele>${50 + 10 * Math.sin(a)}</ele>` : ''}</rtept>`); }
+  const rte = `<gpx><rte><name><![CDATA[湖边 & 小环]]></name>${ring.join('')}</rte></gpx>`;
+  assert.equal(parseGpx(rte).name, '湖边 & 小环');
+  const j3 = await buildRouteFromGpx(rte);
+  assert.equal(j3.type, 'loop');
+  assert.equal(j3.name, '湖边 & 小环');
+  assert.ok(j3.points.data.every((r) => Number.isFinite(r[3])), '缺失高程已插补');
+  await assert.rejects(buildRouteFromGpx('<gpx><trk><trkseg><trkpt lat="40" lon="116"/><trkpt lat="40.0001" lon="116"/></trkseg></trk></gpx>'), /太短/);
+  await assert.rejects(buildRouteFromGpx('<gpx></gpx>'), /没有轨迹点/);
+  // 平滑与坡度的基本性质
+  const d = Array.from({ length: 100 }, (_, i) => i * 10);
+  assert.deepEqual(gaussianSmooth(d.map(() => 5), d).map((v) => Math.round(v * 1e9) / 1e9), d.map(() => 5));
+  assert.ok(grades(d.map((x) => x * 0.05), d).every((g) => Math.abs(g - 5) < 1e-9));
+});

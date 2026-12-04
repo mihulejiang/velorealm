@@ -104,6 +104,7 @@ b { font-weight: 600; font-variant-numeric: tabular-nums; }
 .menu.open { opacity: 1; transform: none; pointer-events: auto; }
 .menu-item { border-radius: 8px; justify-content: flex-start; width: 100%; color: var(--glass-muted); }
 .menu-item.active { color: var(--glass-primary-text); }
+.menu-item[hidden] { display: none; }
 .menu.settings { width: 260px; padding: 12px; gap: 12px; }
 .field-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; color: var(--glass-muted); font-size: 12px; }
 .field-head b { color: var(--glass-primary-text); }

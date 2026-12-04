@@ -61,6 +61,9 @@
         <label class="row"><span>自动暂停（停踩且停下时停表）</span><input id="autoPause" type="checkbox" checked></label>
         <label class="row"><span>幽灵骑手（个人最好）</span><input id="ghostOn" type="checkbox" checked></label>
       </div>
+      <button class="menu-item" id="btnImport" title="GPX 自带高程时直接使用，否则取地形数据；在本机浏览器里处理，不上传"><span data-icon="upload"></span>导入 GPX 路线…</button>
+      <button class="menu-item" id="btnDelRoute" hidden><span data-icon="trash"></span>删除这条导入路线</button>
+      <input type="file" id="gpxFile" accept=".gpx,application/gpx+xml" hidden>
       <button class="menu-item" id="btnLog"><span data-icon="terminal"></span>设备日志</button>
     </div>
   </div>

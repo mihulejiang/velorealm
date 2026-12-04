@@ -3,7 +3,8 @@ import { Route, Ride, trainerGrade, powerZone, isLoopRoute, repeatRouteJson } fr
 import { RideMap, BASEMAPS, gradeColor } from './map3d.js';
 import { Profile } from './profile.js';
 import { icon } from './icons.js';
-import { saveRide, loadRide, clearRide, putHistory, listHistory, historyForRoute, deleteHistory } from './store.js';
+import { saveRide, loadRide, clearRide, putHistory, listHistory, historyForRoute, deleteHistory, putRoute, listRoutes, deleteRoute } from './store.js';
+import { buildRouteFromGpx, terrariumSampler } from './route-build.js';
 import { historyRecord, bests, Ghost } from './history.js';
 import { rideToFit } from './fit.js';
 
@@ -141,18 +142,28 @@ $('btnLog').onclick = () => { closeMenus(); $('historyDrawer').classList.remove(
 $('btnLogClose').onclick = () => $('drawer').classList.remove('open');
 
 // ---------- 路线 ----------
-async function loadIndex() {
-  const list = await (await fetch(`${ROUTES_BASE}index.json`, { cache: 'no-store' })).json();
+async function loadIndex({ load = true } = {}) {
+  const preset = await (await fetch(`${ROUTES_BASE}index.json`, { cache: 'no-store' })).json();
+  const mine = (await listRoutes().catch((e) => { log('err', `读取导入路线失败：${e.message}`); return []; }))
+    .sort((a, b) => a.name.localeCompare(b.name, 'zh'));
+  state.imported = new Map(mine.map((j) => [j.id, j]));
+  const list = [...preset, ...mine.map((j) => ({ id: j.id, name: j.name, length_m: j.summary.length_m, gain_m: j.summary.gain_m, imported: true }))];
   state.routeList = list;
   const sel = $('routeSel');
-  sel.innerHTML = list.map((r) => `<option value="${r.id}">${r.name} · ${(r.length_m / 1000).toFixed(1)} km ↑${Math.round(r.gain_m)} m</option>`).join('');
+  const opt = (r) => `<option value="${r.id}">${r.name} · ${(r.length_m / 1000).toFixed(1)} km ↑${Math.round(r.gain_m)} m</option>`;
+  sel.innerHTML = `<optgroup label="预置路线">${preset.map(opt).join('')}</optgroup>`
+    + (mine.length ? `<optgroup label="我导入的">${list.filter((r) => r.imported).map(opt).join('')}</optgroup>` : '');
   sel.value = list.some((r) => r.id === settings.routeId) ? settings.routeId : list[0]?.id;
-  sel.onchange = () => { settings.routeId = sel.value; saveSettings(); loadRoute(list.find((r) => r.id === sel.value)); };
-  await loadRoute(list.find((r) => r.id === sel.value));
+  sel.onchange = () => {
+    if (state.ride?.started && !state.ride.finished && !confirm('切换路线会结束当前骑行，继续？')) { sel.value = state.entry.id; return; }
+    settings.routeId = sel.value; saveSettings(); loadRoute(list.find((r) => r.id === sel.value));
+  };
+  if (load) await loadRoute(list.find((r) => r.id === sel.value));
 }
 
 async function loadRoute(entry) {
-  const json = await (await fetch(`${ROUTES_BASE}${entry.path}`, { cache: 'no-store' })).json();
+  const json = entry.imported ? state.imported.get(entry.id) : await (await fetch(`${ROUTES_BASE}${entry.path}`, { cache: 'no-store' })).json();
+  $('btnDelRoute').hidden = !entry.imported;
   state.entry = entry;
   state.baseJson = json;
   await applyRoute();
@@ -580,6 +591,39 @@ $('laps').onchange = async (e) => {
   saveSettings();
   await applyRoute();
   toast(n > 1 ? `已设为 ${n} 圈，共 ${(state.route.length / 1000).toFixed(1)} km` : '已设为 1 圈');
+};
+
+// ---------- 导入 GPX ----------
+$('btnImport').onclick = () => { closeMenus(); $('gpxFile').click(); };
+$('gpxFile').onchange = async (e) => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  if (state.ride?.started && !state.ride.finished && !confirm('导入后会切换到新路线并结束当前骑行，继续？')) return;
+  toast(`正在处理 ${file.name}…`, 'ok', 2500);
+  try {
+    const json = await buildRouteFromGpx(await file.text(), { fallbackName: file.name.replace(/\.gpx$/i, ''), demElevation: terrariumSampler() });
+    await putRoute(json);
+    log('info', `已导入路线 ${json.name}：${(json.summary.length_m / 1000).toFixed(2)} km，爬升 ${Math.round(json.summary.gain_m)} m，高程来源 ${json.processing.elevation}，去尖刺 ${json.processing.spike_points} 点`);
+    settings.routeId = json.id; saveSettings();
+    await loadIndex();
+    toast(`已导入 ${json.name} · ${(json.summary.length_m / 1000).toFixed(1)} km ↑${Math.round(json.summary.gain_m)} m（${json.processing.elevation}）`, 'ok', 5000);
+  } catch (err) {
+    log('err', `导入失败：${err.message}`);
+    toast(`导入失败：${err.message}`, 'err', 6000);
+  }
+};
+$('btnDelRoute').onclick = async () => {
+  closeMenus();
+  const entry = state.entry;
+  if (!entry?.imported) return;
+  const riding = state.ride?.started && !state.ride.finished;
+  if (!confirm(`删除导入的路线“${entry.name}”？删除后无法恢复（已有的骑行记录保留）。${riding ? '\n当前骑行也会结束。' : ''}`)) return;
+  await deleteRoute(entry.id);
+  log('info', `已删除导入路线 ${entry.name}`);
+  settings.routeId = null; saveSettings();
+  await loadIndex();
+  toast(`已删除 ${entry.name}`);
 };
 
 $('ghostOn').checked = settings.ghost;
