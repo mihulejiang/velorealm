@@ -378,3 +378,27 @@ test('结构化训练：时间轴、爬升段插值、步进与完成', async ()
   assert.equal(workoutAt(ss, 600, 300).watts, 270);
   assert.equal(findWorkout('nope'), null);
 });
+
+test('骑行统计：NP/IF/TSS、最佳功率、区间分布、心率踏频', async () => {
+  const { rideStats, bestAverage, normalizedPower } = await import('../js/stats.js');
+  // 恒定 200 W 一小时、FTP 200：NP=200，IF=1，TSS=100
+  const flat = Array.from({ length: 3600 }, () => ({ power: 200, hr: 150, cadence: 90, speed: 10 }));
+  let s = rideStats(flat, 200);
+  assert.equal(Math.round(s.np), 200); assert.equal(s.if.toFixed(3), '1.000'); assert.equal(Math.round(s.tss), 100);
+  assert.equal(s.zones[3], 3600); // 200/200 = 100% → Z4
+  assert.equal(s.avgHr, 150); assert.equal(s.maxSpeedKmh, 36); assert.equal(Math.round(s.workKj), 720);
+  // 间歇：30 s 400 W / 30 s 0 W 交替，均功 200，但 NP 明显更高
+  const iv = Array.from({ length: 1200 }, (_, i) => ({ power: Math.floor(i / 30) % 2 ? 0 : 400, hr: null, cadence: 0, speed: 8 }));
+  s = rideStats(iv, 250);
+  assert.equal(Math.round(s.avgPower), 200);
+  assert.ok(s.np > 260 && s.np < 340, `NP ${s.np}`);
+  assert.equal(s.best[5], 400); assert.equal(s.best[60], 200); assert.equal(s.best[1200], 200); assert.equal(s.best[300], 200);
+  assert.equal(s.avgHr, null); assert.equal(s.avgCadence, null);
+  assert.equal(s.zones[0], 600); assert.equal(s.zones[6], 600); // 0 W 计 Z1，400/250=160% → Z7
+  // 太短：NP 与长窗口为 null
+  assert.equal(normalizedPower([100, 100]), null);
+  assert.equal(bestAverage([100, 200, 300], 5), null);
+  assert.equal(bestAverage([100, 200, 300, 50], 2), 250);
+  s = rideStats([], 200);
+  assert.equal(s.np, null); assert.equal(s.maxPower, 0);
+});

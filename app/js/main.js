@@ -1,5 +1,7 @@
 import { FtmsTrainer, HeartRateMonitor, SimulatedTrainer, bluetoothAvailable } from './devices.js';
-import { Route, Ride, trainerGrade, powerZone, isLoopRoute, repeatRouteJson } from './ride.js';
+import { Route, Ride, trainerGrade, powerZone, isLoopRoute, repeatRouteJson, POWER_ZONES } from './ride.js';
+import { rideStats, BEST_WINDOWS } from './stats.js';
+import { drawRideChart } from './ride-chart.js';
 import { RideMap, BASEMAPS, gradeColor } from './map3d.js';
 import { Profile } from './profile.js';
 import { icon } from './icons.js';
@@ -30,7 +32,7 @@ const state = {
   lastDataAt: 0, lastSent: null, lastSentAt: 0, sending: false, cumGain: [],
   lastPhysicsAt: performance.now(), startShown: false, finishShown: false,
   routeList: [], pendingSnap: null,
-  pb: { best: null, seg: {} }, ghost: null,
+  pb: { best: null, seg: {} }, ghost: null, viewRec: null, finishView: null,
   wk: null, // 进行中的训练：{ workout, tl, startAt（开始时的骑行用时）, index, done }
 };
 
@@ -66,9 +68,10 @@ function log(dir, text) {
 }
 
 // ---------- 对话框 ----------
-function showDialog(html) {
+function showDialog(html, { wide = false } = {}) {
   const ov = $('overlay');
   if (!html) { ov.classList.remove('show'); return; }
+  $('dialog').classList.toggle('wide', wide);
   $('dialog').innerHTML = html;
   hydrateIcons($('dialog'));
   requestAnimationFrame(() => ov.classList.add('show'));
@@ -94,7 +97,56 @@ $('dialog').addEventListener('click', (e) => {
   else if (act === 'resume') resumeSaved();
   else if (act === 'discard') discardSaved();
   else if (act === 'go') togglePause();
+  else if (act === 'rec-fit' || act === 'rec-tcx') exportRide(act.slice(4), recordAsRide(state.viewRec), state.viewRec.routeId);
+  else if (act === 'close') restoreDialog();
 });
+
+// ---------- 骑行统计与曲线（完成页、历史详情共用） ----------
+const fmtW = (w) => (w == null ? '--' : String(Math.round(w)));
+const WIN_LABEL = { 5: '5 秒', 60: '1 分钟', 300: '5 分钟', 1200: '20 分钟' };
+function detailHtml(samples, ftp) {
+  const st = rideStats(samples, ftp);
+  const cell = (label, value, unit = '') => `<div><span class="eyebrow">${label}</span><b>${value}${unit && value !== '--' ? `<em>${unit}</em>` : ''}</b></div>`;
+  const zoneTotal = st.zones.reduce((a, b) => a + b, 0) || 1;
+  const zones = POWER_ZONES.map((z, i) => ({ ...z, sec: st.zones[i] })).filter((z) => z.sec > 0);
+  return `<div class="detail">
+    <div class="stats compact">
+      ${cell('标准化功率 NP', fmtW(st.np), 'W')}${cell('强度 IF', st.if == null ? '--' : st.if.toFixed(2))}${cell('训练负荷 TSS', fmtW(st.tss))}${cell('最大功率', fmtW(st.maxPower), 'W')}
+      ${BEST_WINDOWS.map((w) => cell(`最佳 ${WIN_LABEL[w]}`, fmtW(st.best[w]), 'W')).join('')}
+      ${cell('平均心率', fmtW(st.avgHr), 'bpm')}${cell('最高心率', fmtW(st.maxHr), 'bpm')}${cell('平均踏频', fmtW(st.avgCadence), 'rpm')}${cell('最高速度', st.maxSpeedKmh.toFixed(1), 'km/h')}
+    </div>
+    <div class="zone-dist" title="各功率区间用时（FTP ${ftp} W，0 W 计入 Z1）">
+      <div class="zone-bar">${zones.map((z) => `<i style="flex:${z.sec};background:${z.color}" title="Z${z.z} ${z.name} ${fmtTime(z.sec)}"></i>`).join('')}</div>
+      <div class="zone-legend">${zones.map((z) => `<span><i style="background:${z.color}"></i>Z${z.z} ${fmtTime(z.sec)} · ${Math.round((z.sec / zoneTotal) * 100)}%</span>`).join('')}</div>
+    </div>
+    <canvas class="ride-chart" id="rideChart"></canvas>
+    <p class="detail-note">按 FTP ${ftp} W 计算 · 做功 ${Math.round(st.workKj)} kJ · 移动 ${fmtTime(st.seconds)}</p>
+  </div>`;
+}
+function showDetailDialog(html, samples, ftp) {
+  showDialog(html, { wide: true });
+  drawRideChart($('rideChart'), samples, ftp);
+}
+function showRecord(rec) {
+  state.viewRec = rec;
+  const ftp = rec.ftp || settings.ftp;
+  showDetailDialog(`<h2>${rec.routeName}</h2><p>${new Date(rec.startWall).toLocaleString()}${rec.ftp ? '' : `<br><small>这条记录没有保存当时的 FTP，按当前 ${ftp} W 计算</small>`}</p>
+    <div class="stats">
+      <div><span class="eyebrow">用时</span><b>${fmtTime(rec.elapsed)}</b></div>
+      <div><span class="eyebrow">均功</span><b>${Math.round(rec.avgPower || 0)}<em>W</em></b></div>
+      <div><span class="eyebrow">距离</span><b>${(rec.dist / 1000).toFixed(2)}<em>km</em></b></div>
+    </div>
+    ${detailHtml(rec.samples, ftp)}
+    <div class="actions"><button class="btn primary" data-act="rec-fit"><span data-icon="download"></span>导出 FIT</button><button class="btn" data-act="rec-tcx">TCX</button><button class="btn" data-act="close"><span data-icon="x"></span>关闭</button></div>`, rec.samples, ftp);
+}
+/** 关闭历史详情后，回到当前骑行应有的对话框 */
+function restoreDialog() {
+  state.viewRec = null;
+  const ride = state.ride;
+  if (ride?.finished && state.finishView) showDetailDialog(...state.finishView);
+  else if (ride?.started || !state.route) showDialog(null);
+  else state.trainer ? readyDialog(state.trainer.kind === 'sim') : welcomeDialog();
+}
 
 // ---------- 地图与剖面 ----------
 const rideMap = new RideMap($('map'), { basemap: settings.basemap, terrain: settings.terrain });
@@ -435,6 +487,7 @@ function onFinish() {
     log('info', '路线已骑完，训练提前结束，骑行台恢复为平路阻力');
   }
   const rec = historyRecord(ride, routeKey(), state.route.name);
+  rec.ftp = settings.ftp; // IF/TSS 按当时的 FTP 计算
   // 与此前的最好比（恢复后再次完赛时排除自己）
   const prev = state.pb.best && state.pb.best.id !== rec.id ? state.pb.best : null;
   const prevSeg = state.pb.seg;
@@ -449,7 +502,7 @@ function onFinish() {
     ? `<span class="pb">新的个人最好！</span>比之前快 ${fmtTime(prev.elapsed - ride.elapsed)}`
     : `比个人最好慢 ${fmtTime(ride.elapsed - prev.elapsed)}`;
   putHistory(rec).then(loadBests).catch((e) => { log('err', `保存骑行记录失败：${e.message}`); toast(`保存骑行记录失败：${e.message}`, 'err', 5000); });
-  showDialog(`<div class="dialog-ic"><span data-icon="${prev && ride.elapsed < prev.elapsed ? 'trophy' : 'flag'}" data-size="22"></span></div>
+  const finishHtml = `<div class="dialog-ic"><span data-icon="${prev && ride.elapsed < prev.elapsed ? 'trophy' : 'flag'}" data-size="22"></span></div>
     <h2>完成 ${state.route.name}</h2><p>${verdict}<br>${new Date().toLocaleString()}</p>
     <div class="stats">
       <div><span class="eyebrow">用时</span><b>${fmtTime(ride.elapsed)}</b></div>
@@ -457,7 +510,10 @@ function onFinish() {
       <div><span class="eyebrow">距离</span><b>${(ride.dist / 1000).toFixed(2)}<em>km</em></b></div>
       ${segs}
     </div>
-    <div class="actions"><button class="btn primary" data-act="export"><span data-icon="download"></span>导出 FIT</button><button class="btn" data-act="export-tcx">TCX</button><button class="btn" data-act="again"><span data-icon="rotate-ccw"></span>再骑一次</button></div>`);
+    ${detailHtml(ride.samples, settings.ftp)}
+    <div class="actions"><button class="btn primary" data-act="export"><span data-icon="download"></span>导出 FIT</button><button class="btn" data-act="export-tcx">TCX</button><button class="btn" data-act="again"><span data-icon="rotate-ccw"></span>再骑一次</button></div>`;
+  state.finishView = [finishHtml, ride.samples, settings.ftp];
+  showDetailDialog(...state.finishView);
   log('info', `完成：用时 ${fmtTime(ride.elapsed)}，均功 ${Math.round(ride.avgPower || 0)} W`);
   persist();
   keepAwake(false);
@@ -731,7 +787,7 @@ async function renderHistory() {
   for (const r of recs) if (!bestId[r.routeId] || r.elapsed < bestId[r.routeId].elapsed) bestId[r.routeId] = r;
   box.innerHTML = recs.length ? recs.map((r) => `<div class="h-item" data-id="${encodeURIComponent(r.id)}">
       <div class="h-title">${bestId[r.routeId] === r ? '<span class="h-pb" title="个人最好"><span data-icon="trophy" data-size="14"></span></span>' : ''}${r.routeName}</div>
-      <div class="h-acts"><button class="icon-btn" data-h="fit" title="导出 FIT">FIT</button><button class="icon-btn" data-h="tcx" title="导出 TCX">TCX</button><button class="icon-btn" data-h="del" title="删除这条记录"><span data-icon="trash" data-size="14"></span></button></div>
+      <div class="h-acts"><button class="icon-btn" data-h="view" title="查看统计与曲线"><span data-icon="activity" data-size="14"></span></button><button class="icon-btn" data-h="fit" title="导出 FIT">FIT</button><button class="icon-btn" data-h="tcx" title="导出 TCX">TCX</button><button class="icon-btn" data-h="del" title="删除这条记录"><span data-icon="trash" data-size="14"></span></button></div>
       <div class="h-meta">${new Date(r.startWall).toLocaleString()} · ${fmtTime(r.elapsed)} · ${(r.dist / 1000).toFixed(2)} km · 均功 ${Math.round(r.avgPower || 0)} W · 爬升 ${Math.round(r.gain)} m</div>
     </div>`).join('') : '<div class="empty">还没有完成过的骑行。骑完一条路线后会自动保存在这里（只存在本机浏览器）。</div>';
   hydrateIcons(box);
@@ -740,7 +796,8 @@ async function renderHistory() {
     if (!btn) return;
     const id = decodeURIComponent(btn.closest('.h-item').dataset.id);
     const rec = recs.find((r) => r.id === id);
-    if (btn.dataset.h === 'del') {
+    if (btn.dataset.h === 'view') { $('historyDrawer').classList.remove('open'); showRecord(rec); }
+    else if (btn.dataset.h === 'del') {
       if (!confirm(`删除 ${rec.routeName}（${new Date(rec.startWall).toLocaleString()}）这条记录？删除后无法恢复。`)) return;
       await deleteHistory(id);
       log('info', `已删除骑行记录：${rec.routeName} ${rec.startWall}`);
