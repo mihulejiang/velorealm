@@ -1,57 +1,346 @@
-// 结构化训练（ERG）：内置训练计划，按 FTP 百分比给目标功率。纯函数，不依赖 DOM。
-// 每步 { min: 时长（分钟）, pct: 固定 %FTP } 或 { min, from, to: 线性爬升/下降 }，label 可选。
+// 结构化训练：课表模型、文本语法、ZWO / ERG / MRC 导入、时间轴与目标功率。纯函数，不依赖 DOM。
+//
+// 步骤：{ dur: 秒, label, intensity: warmup|active|rest|cooldown, kind: fixed|range|ramp|free, unit: pct|w, a, b, cad: [lo, hi]|null }
+//   fixed  固定目标 a；range 目标范围 a–b，ERG 取中值；ramp 从 a 线性变到 b；free 自由骑（不锁功率，按路线坡度）。
+//   unit=pct 时 a/b 是 %FTP，unit=w 时是瓦数。
+//
+// 文本语法（取 intervals.icu 课表语法的常用子集）：
+//   - 每个步骤一行，以 “-” 开头：时长（1h、10m、30s、1m30）+ 目标（90%、80-90%、250w、200-250w、Z2、ramp 50-75%、freeride）
+//     + 可选踏频（90rpm、85-95rpm）+ 可选 intensity=warmup|active|rest|cooldown，其余文字作为步骤名。
+//   - 不以 “-” 开头的行是小标题；小标题里带 “3x” 时，其后的步骤（到空行或下一个小标题为止）重复 3 次。
+import { normalizedPower } from './stats.js';
 
-const rep = (n, steps) => Array.from({ length: n }, () => steps).flat();
+/** 区间目标（Coggan 7 区，%FTP 范围；ERG 取中值） */
+export const ZONE_PCT = [null, [45, 55], [56, 75], [76, 90], [91, 105], [106, 120], [121, 150], [151, 180]];
 
-export const WORKOUTS = [
-  {
-    id: 'erg-try', name: 'ERG 体验 6 分钟', note: '联调用：短时间内切换几档功率，确认骑行台能跟上',
-    steps: [{ min: 2, pct: 50, label: '轻松' }, { min: 1, pct: 80, label: '中等' }, { min: 1, pct: 100, label: 'FTP' }, { min: 2, pct: 50, label: '放松' }],
-  },
-  {
-    id: 'endurance-45', name: '耐力 45 分钟', note: 'Z2 有氧基础',
-    steps: [{ min: 10, from: 50, to: 68, label: '热身' }, { min: 30, pct: 68, label: '耐力' }, { min: 5, from: 60, to: 45, label: '放松' }],
-  },
-  {
-    id: 'sweetspot-3x10', name: '甜区 3×10 分钟', note: '88–93% FTP，组间 5 分钟恢复',
-    steps: [{ min: 10, from: 50, to: 75, label: '热身' }, ...rep(3, [{ min: 10, pct: 90, label: '甜区' }, { min: 5, pct: 55, label: '恢复' }]), { min: 5, from: 55, to: 45, label: '放松' }],
-  },
-  {
-    id: 'threshold-2x20', name: '阈值 2×20 分钟', note: '95–100% FTP',
-    steps: [{ min: 10, from: 50, to: 80, label: '热身' }, { min: 20, pct: 97, label: '阈值' }, { min: 5, pct: 55, label: '恢复' }, { min: 20, pct: 97, label: '阈值' }, { min: 10, from: 60, to: 45, label: '放松' }],
-  },
-  {
-    id: 'vo2-5x3', name: 'VO2max 5×3 分钟', note: '115% FTP，组间 3 分钟恢复',
-    steps: [{ min: 12, from: 50, to: 80, label: '热身' }, ...rep(5, [{ min: 3, pct: 115, label: 'VO2max' }, { min: 3, pct: 50, label: '恢复' }]), { min: 8, from: 55, to: 45, label: '放松' }],
-  },
+const INTENSITY_WORDS = [
+  ['warmup', /warm|热身/i],
+  ['cooldown', /cool|放松|冷身/i],
+  ['rest', /rest|recover|恢复|休息/i],
 ];
+const INTENSITY_LABEL = { warmup: '热身', active: '训练', rest: '恢复', cooldown: '放松' };
+const INTENSITY_TAGS = { warmup: 'warmup', cooldown: 'cooldown', rest: 'rest', recovery: 'rest', active: 'active', interval: 'active' };
 
-export const findWorkout = (id) => WORKOUTS.find((w) => w.id === id) || null;
+const intensityFromText = (text) => INTENSITY_WORDS.find(([, re]) => re.test(text || ''))?.[0] ?? null;
 
-/** 训练计划的时间轴：每步的起止秒数与总时长 */
-export function timeline(workout) {
+// ---------- 时长 ----------
+const DUR_RE = /^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+)(s)?)?$/i;
+/** “10m” “1h30m” “1m30” “90s” → 秒；不是时长时返回 null */
+export function parseDuration(token) {
+  const m = DUR_RE.exec(token);
+  if (!m || (!m[1] && !m[2] && !m[4])) return null; // 必须带 h / m / s 之一，避免把纯数字当时长
+  if (m[3] && !m[4] && !m[2]) return null; // “1h30” 有歧义，不接受
+  return Math.round((Number(m[1] || 0) * 3600) + (Number(m[2] || 0) * 60) + Number(m[3] || 0));
+}
+export function formatDuration(sec) {
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  return `${h ? `${h}h` : ''}${m ? `${m}m` : ''}${s ? `${s}s` : ''}` || '0s';
+}
+
+// ---------- 文本语法 ----------
+/** 解析一行步骤（不含开头的 “-”）。返回 { step } 或 { error } */
+function parseStepLine(body, header) {
+  const tokens = body.trim().split(/\s+/).filter(Boolean);
+  let dur = null, kind = null, unit = null, a = null, b = null, cad = null, ramp = false, intensity = null;
+  const words = [];
+  for (const tok of tokens) {
+    let m;
+    const d = dur == null ? parseDuration(tok) : null;
+    if (d != null) { dur = d; continue; }
+    if (/^ramp$/i.test(tok)) { ramp = true; continue; }
+    if (/^(freeride|free|自由骑)$/i.test(tok)) { kind = 'free'; continue; }
+    if ((m = /^(\d+(?:\.\d+)?)%?-(\d+(?:\.\d+)?)%$/.exec(tok))) { unit = 'pct'; a = +m[1]; b = +m[2]; kind = 'range'; continue; }
+    if ((m = /^(\d+(?:\.\d+)?)%$/.exec(tok))) { unit = 'pct'; a = b = +m[1]; kind = 'fixed'; continue; }
+    if ((m = /^(\d+)w?-(\d+)w$/i.exec(tok))) { unit = 'w'; a = +m[1]; b = +m[2]; kind = 'range'; continue; }
+    if ((m = /^(\d+)w$/i.exec(tok))) { unit = 'w'; a = b = +m[1]; kind = 'fixed'; continue; }
+    if ((m = /^z([1-7])$/i.exec(tok))) { unit = 'pct'; [a, b] = ZONE_PCT[+m[1]]; kind = 'range'; continue; }
+    if ((m = /^(\d+)(?:-(\d+))?rpm$/i.exec(tok))) { cad = [+m[1], +(m[2] ?? m[1])]; continue; }
+    if ((m = /^intensity=(\w+)$/i.exec(tok))) {
+      intensity = INTENSITY_TAGS[m[1].toLowerCase()] ?? null;
+      if (!intensity) return { error: `不认识的 intensity：${m[1]}` };
+      continue;
+    }
+    words.push(tok);
+  }
+  if (dur == null || dur <= 0) return { error: '缺少时长（如 10m、30s、1m30）' };
+  if (kind !== 'free') {
+    if (a == null) return { error: '缺少目标（如 90%、250w、Z2、ramp 50-75%，或 freeride）' };
+    if (ramp) kind = 'ramp';
+    else if (kind === 'range' && a > b) [a, b] = [b, a];
+    if (Math.max(a, b) > (unit === 'pct' ? 400 : 2500)) return { error: '目标功率过高' };
+  }
+  const label = words.join(' ');
+  intensity ||= intensityFromText(label) || intensityFromText(header) || null;
+  const free = kind === 'free';
+  return { step: { dur, label, header, intensity, kind, unit: free ? null : unit, a: free ? null : a, b: free ? null : b, cad } };
+}
+
+/**
+ * 解析文本课表。
+ * @returns {{ steps: object[], errors: {line: number, msg: string}[] }}
+ */
+export function parseWorkoutText(text) {
+  const steps = [], errors = [];
+  let block = null; // { reps, steps }
+  let header = '';
+  const flush = () => {
+    if (!block) return;
+    for (let k = 0; k < block.reps; k++) steps.push(...block.steps.map((s) => ({ ...s, inRepeat: true })));
+    block = null;
+  };
+  String(text || '').split(/\r?\n/).forEach((raw, i) => {
+    const line = raw.trim();
+    if (!line) { flush(); header = ''; return; }
+    if (line.startsWith('-')) {
+      const r = parseStepLine(line.slice(1), header);
+      if (r.error) { errors.push({ line: i + 1, msg: r.error }); return; }
+      (block ? block.steps : steps).push(r.step);
+      return;
+    }
+    // 小标题：作为其后步骤的默认名称；带 “Nx” 时开始重复组
+    flush();
+    const m = /(?:^|\s)(\d+)\s*[x×](?=\s|$)/i.exec(line);
+    header = (m ? line.replace(m[0], ' ') : line).trim();
+    if (m) {
+      const reps = +m[1];
+      if (reps < 1 || reps > 50) { errors.push({ line: i + 1, msg: '重复次数应在 1–50 之间' }); return; }
+      block = { reps, steps: [] };
+    }
+  });
+  flush();
+  // 补齐强度与名称
+  const out = steps.map((s, i) => {
+    let intensity = s.intensity;
+    if (!intensity) {
+      const pk = s.kind === 'free' ? null : Math.max(s.a, s.b);
+      const low = s.unit === 'pct' && pk != null && pk < 65;
+      if (low && s.inRepeat) intensity = 'rest';
+      else if (low && i === 0) intensity = 'warmup';
+      else if (low && i === steps.length - 1) intensity = 'cooldown';
+      else intensity = s.kind === 'ramp' && i === 0 ? 'warmup' : 'active';
+    }
+    const { inRepeat, header, ...rest } = s;
+    // 没写名称的步骤：恢复步骤叫“恢复”，其余沿用小标题
+    return { ...rest, intensity, label: s.label || (intensity !== 'rest' && header) || (s.kind === 'free' ? '自由骑' : INTENSITY_LABEL[intensity]) };
+  });
+  if (!out.length && !errors.length) errors.push({ line: 0, msg: '没有步骤：每个步骤一行，以 “-” 开头' });
+  return { steps: out, errors };
+}
+
+function stepLine(s) {
+  const t = [formatDuration(s.dur)];
+  const num = (v) => String(Math.round(v * 10) / 10);
+  if (s.kind === 'free') t.push('freeride');
+  else {
+    const sfx = s.unit === 'w' ? 'w' : '%';
+    const zone = s.unit === 'pct' && s.kind === 'range' ? ZONE_PCT.findIndex((z) => z && z[0] === s.a && z[1] === s.b) : -1;
+    if (zone > 0) t.push(`Z${zone}`);
+    else if (s.kind === 'ramp') t.push('ramp', `${num(s.a)}-${num(s.b)}${sfx}`);
+    else if (s.kind === 'range') t.push(`${num(s.a)}-${num(s.b)}${sfx}`);
+    else t.push(`${num(s.a)}${sfx}`);
+  }
+  if (s.cad) t.push(s.cad[0] === s.cad[1] ? `${s.cad[0]}rpm` : `${s.cad[0]}-${s.cad[1]}rpm`);
+  if (s.label) t.push(s.label);
+  if (s.intensity !== 'active' && intensityFromText(s.label) !== s.intensity) t.push(`intensity=${s.intensity}`);
+  return `- ${t.join(' ')}`;
+}
+
+/** 步骤 → 文本（连续重复的 1–4 步一组合并为 “Nx”） */
+export function workoutToText(steps) {
+  const lines = steps.map(stepLine);
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    let best = null;
+    for (let L = 1; L <= 4 && i + 2 * L <= lines.length; L++) {
+      let k = 1;
+      while (i + (k + 1) * L <= lines.length && lines.slice(i + k * L, i + (k + 1) * L).every((x, j) => x === lines[i + j])) k++;
+      if (k >= 2 && (!best || k * L > best.k * best.L)) best = { L, k };
+    }
+    if (best) {
+      if (out.length && out.at(-1) !== '') out.push('');
+      out.push(`${best.k}x`, ...lines.slice(i, i + best.L), '');
+      i += best.k * best.L;
+    } else { out.push(lines[i]); i++; }
+  }
+  while (out.at(-1) === '') out.pop();
+  return out.join('\n');
+}
+
+// ---------- 文件导入 ----------
+const xmlText = (s) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&').trim();
+const attrs = (s) => Object.fromEntries([...s.matchAll(/(\w+)\s*=\s*"([^"]*)"/g)].map((m) => [m[1].toLowerCase(), m[2]]));
+
+/** Zwift .zwo（功率为 FTP 的小数） */
+export function parseZwo(xml) {
+  const name = xmlText(/<name>([\s\S]*?)<\/name>/i.exec(xml)?.[1] ?? '');
+  const note = xmlText(/<description>([\s\S]*?)<\/description>/i.exec(xml)?.[1] ?? '');
+  const body = /<workout>([\s\S]*?)<\/workout>/i.exec(xml)?.[1];
+  if (body == null) throw new Error('不是有效的 ZWO 文件：找不到 <workout>');
+  const steps = [];
+  const pct = (v) => Math.round(Number(v) * 1000) / 10;
+  const cadOf = (v) => (v ? [Math.round(+v), Math.round(+v)] : null);
+  for (const m of body.matchAll(/<(SteadyState|SolidState|Warmup|Cooldown|Ramp|IntervalsT|FreeRide|MaxEffort)\b([^>]*?)\/?>/gi)) {
+    const tag = m[1].toLowerCase(), a = attrs(m[2]);
+    const dur = Math.round(Number(a.duration));
+    if (tag === 'intervalst') {
+      const reps = Math.max(1, Math.round(Number(a.repeat) || 1));
+      for (let k = 0; k < reps; k++) {
+        steps.push({ dur: Math.round(+a.onduration), label: '训练', intensity: 'active', kind: 'fixed', unit: 'pct', a: pct(a.onpower), b: pct(a.onpower), cad: cadOf(a.cadence) });
+        steps.push({ dur: Math.round(+a.offduration), label: '恢复', intensity: 'rest', kind: 'fixed', unit: 'pct', a: pct(a.offpower), b: pct(a.offpower), cad: cadOf(a.cadenceresting) });
+      }
+    } else if (tag === 'freeride' || tag === 'maxeffort') {
+      steps.push({ dur, label: tag === 'maxeffort' ? '全力' : '自由骑', intensity: 'active', kind: 'free', unit: null, a: null, b: null, cad: cadOf(a.cadence) });
+    } else if (tag === 'steadystate' || tag === 'solidstate') {
+      steps.push({ dur, label: '', intensity: 'active', kind: 'fixed', unit: 'pct', a: pct(a.power), b: pct(a.power), cad: cadOf(a.cadence) });
+    } else {
+      // Warmup / Cooldown / Ramp：从 PowerLow 线性变到 PowerHigh
+      const intensity = tag === 'warmup' ? 'warmup' : tag === 'cooldown' ? 'cooldown' : 'active';
+      steps.push({ dur, label: '', intensity, kind: 'ramp', unit: 'pct', a: pct(a.powerlow), b: pct(a.powerhigh), cad: cadOf(a.cadence) });
+    }
+  }
+  return finishImported(steps, name, note);
+}
+
+/** .erg（瓦数）/ .mrc（%FTP）：[COURSE DATA] 为“分钟 数值”折线，同一时刻两点表示跳变 */
+export function parseErgMrc(text, { ext = '' } = {}) {
+  const head = /\[COURSE HEADER\]([\s\S]*?)\[END COURSE HEADER\]/i.exec(text)?.[1] ?? '';
+  const data = /\[COURSE DATA\]([\s\S]*?)\[END COURSE DATA\]/i.exec(text)?.[1];
+  if (data == null) throw new Error('不是有效的 ERG / MRC 文件：找不到 [COURSE DATA]');
+  const unit = /PERCENT/i.test(head) || /mrc$/i.test(ext) ? 'pct' : 'w';
+  const field = (k) => new RegExp(`^\\s*${k}\\s*=\\s*(.+)$`, 'im').exec(head)?.[1]?.trim() ?? '';
+  const pts = data.split(/\r?\n/).map((l) => l.trim().split(/\s+/).map(Number)).filter((p) => p.length >= 2 && p.every(Number.isFinite));
+  const steps = [];
+  for (let i = 1; i < pts.length; i++) {
+    const [t0, v0] = pts[i - 1], [t1, v1] = pts[i];
+    const dur = Math.round((t1 - t0) * 60);
+    if (dur <= 0) continue;
+    steps.push({ dur, label: '', intensity: 'active', kind: v0 === v1 ? 'fixed' : 'ramp', unit, a: v0, b: v1, cad: null });
+  }
+  return finishImported(steps, field('DESCRIPTION') || field('FILE NAME'), '');
+}
+
+function finishImported(rawSteps, name, note) {
+  const steps = rawSteps.filter((s) => s.dur > 0);
+  if (!steps.length) throw new Error('文件里没有可用的步骤');
+  // 首尾低强度视为热身 / 放松，中间的视为恢复（仅 %FTP 课表能判断）
+  steps.forEach((s, i) => {
+    const pk = s.kind === 'free' ? null : Math.max(s.a, s.b);
+    const low = s.unit === 'pct' && pk != null && pk < 65;
+    if (s.intensity === 'active' && low) s.intensity = i === 0 ? 'warmup' : i === steps.length - 1 ? 'cooldown' : 'rest';
+    s.label ||= INTENSITY_LABEL[s.intensity];
+  });
+  return { name, note, steps };
+}
+
+/** 按扩展名导入课表文件：.zwo / .erg / .mrc / 其它按文本语法 */
+export function importWorkoutFile(fileName, text) {
+  const ext = (/\.(\w+)$/.exec(fileName)?.[1] || '').toLowerCase();
+  const base = fileName.replace(/\.\w+$/, '');
+  let r;
+  if (ext === 'zwo') r = parseZwo(text);
+  else if (ext === 'erg' || ext === 'mrc') r = parseErgMrc(text, { ext });
+  else {
+    const p = parseWorkoutText(text);
+    if (p.errors.length) throw new Error(`第 ${p.errors[0].line} 行：${p.errors[0].msg}`);
+    r = { name: '', note: '', steps: p.steps };
+  }
+  return { name: r.name || base, note: r.note, source: ext || 'txt', text: workoutToText(r.steps), steps: r.steps };
+}
+
+// ---------- 内置课表（文本定义；id 与旧版一致，兼容已保存的设置和存档） ----------
+const BUILTIN_SRC = [
+  ['erg-try', 'ERG 体验 6 分钟', '联调用：短时间内切换几档功率，确认骑行台能跟上',
+    '- 2m 50% 轻松 intensity=warmup\n- 1m 80% 中等\n- 1m 100% FTP\n- 2m 50% 放松'],
+  ['endurance-45', '耐力 45 分钟', 'Z2 有氧基础',
+    '- 10m ramp 50-68% 热身\n- 30m 68% 耐力\n- 5m ramp 60-45% 放松'],
+  ['sweetspot-3x10', '甜区 3×10 分钟', '88–93% FTP，组间 5 分钟恢复',
+    '- 10m ramp 50-75% 热身\n\n3x\n- 10m 90% 甜区\n- 5m 55% 恢复\n\n- 5m ramp 55-45% 放松'],
+  ['threshold-2x20', '阈值 2×20 分钟', '95–100% FTP',
+    '- 10m ramp 50-80% 热身\n- 20m 97% 阈值\n- 5m 55% 恢复\n- 20m 97% 阈值\n- 10m ramp 60-45% 放松'],
+  ['vo2-5x3', 'VO2max 5×3 分钟', '115% FTP，组间 3 分钟恢复',
+    '- 12m ramp 50-80% 热身\n\n5x\n- 3m 115% VO2max\n- 3m 50% 恢复\n\n- 8m ramp 55-45% 放松'],
+];
+export const BUILTIN_WORKOUTS = BUILTIN_SRC.map(([id, name, note, text]) => ({ id, name, note, text, source: 'builtin', builtin: true, steps: parseWorkoutText(text).steps }));
+/** 兼容旧接口 */
+export const WORKOUTS = BUILTIN_WORKOUTS;
+
+export const findWorkout = (id, list = BUILTIN_WORKOUTS) => (id && list.find((w) => w.id === id)) || null;
+
+/** 新建或更新用户课表（校验文本） */
+export function makeWorkout({ id, name, note = '', text, source = 'text' }, now = Date.now()) {
+  const { steps, errors } = parseWorkoutText(text);
+  if (errors.length) throw new Error(errors[0].line ? `第 ${errors[0].line} 行：${errors[0].msg}` : errors[0].msg);
+  if (!String(name || '').trim()) throw new Error('请填写课表名称');
+  return { id: id || `w-${now.toString(36)}`, name: name.trim(), note: String(note || '').trim(), text, source, steps, updatedAt: new Date(now).toISOString() };
+}
+
+// ---------- 时间轴与目标 ----------
+/** 时间轴：每步的起止秒数与总时长。adjust[i] 为第 i 步的增减秒数（训练中延长 / 跳过），步长不小于 0。 */
+export function timeline(workout, adjust = {}) {
   let t = 0;
-  const steps = workout.steps.map((s) => {
-    const dur = Math.round(s.min * 60);
-    const out = { ...s, dur, start: t, end: t + dur };
+  const steps = workout.steps.map((s, i) => {
+    const dur = Math.max(0, Math.round(s.dur + (adjust[i] || 0)));
+    const out = { ...s, index: i, dur, start: t, end: t + dur };
     t += dur;
     return out;
   });
   return { steps, total: t };
 }
 
-/** 某一步在步内 τ 秒时的 %FTP */
-export const stepPct = (s, tau) => (s.pct != null ? s.pct : s.from + ((s.to - s.from) * Math.min(Math.max(tau / s.dur, 0), 1)));
+/** 步骤在步内 τ 秒时的目标值（%FTP 或 W，与 unit 一致）；自由骑返回 null */
+export function stepValue(s, tau) {
+  if (s.kind === 'free') return null;
+  if (s.kind === 'ramp') return s.a + (s.b - s.a) * Math.min(Math.max(s.dur > 0 ? tau / s.dur : 0, 0), 1);
+  if (s.kind === 'range') return (s.a + s.b) / 2;
+  return s.a;
+}
+/** 目标值换算为瓦数（含强度系数） */
+export const toWatts = (s, v, ftp, scale = 1) => (v == null ? null : Math.round((s.unit === 'pct' ? (v / 100) * ftp : v) * scale));
+/** 步骤的瓦数范围 [起, 止]（ramp 保持方向，其它为 [低, 高]）；自由骑为 null */
+export function stepWatts(s, ftp, scale = 1) {
+  if (s.kind === 'free') return null;
+  const a = toWatts(s, s.a, ftp, scale), b = toWatts(s, s.b, ftp, scale);
+  return s.kind === 'ramp' ? [a, b] : [Math.min(a, b), Math.max(a, b)];
+}
+/** 步骤的 %FTP 起止值（预览条用）；自由骑为 null */
+export function stepPctRange(s, ftp) {
+  if (s.kind === 'free') return null;
+  const f = (v) => (s.unit === 'pct' ? v : (v / ftp) * 100);
+  return s.kind === 'range' ? [f((s.a + s.b) / 2), f((s.a + s.b) / 2)] : [f(s.a), f(s.b)];
+}
 
 /**
- * 训练进行到 t 秒（不含暂停）时的状态。
- * @returns {{done: boolean, index: number, step: object|null, next: object|null, pct: number, watts: number, stepLeft: number, totalLeft: number}}
+ * 训练进行到 t 秒时的状态。
+ * @returns {{done: boolean, index: number, step: object|null, next: object|null, watts: number|null, pct: number|null, stepLeft: number, totalLeft: number}}
  */
-export function workoutAt(tl, t, ftp) {
-  if (t >= tl.total) return { done: true, index: tl.steps.length, step: null, next: null, pct: 0, watts: 0, stepLeft: 0, totalLeft: 0 };
+export function workoutAt(tl, t, ftp, scale = 1) {
+  if (t >= tl.total) return { done: true, index: tl.steps.length, step: null, next: null, watts: null, pct: null, stepLeft: 0, totalLeft: 0 };
   const tt = Math.max(0, t);
   const index = tl.steps.findIndex((s) => tt < s.end);
   const step = tl.steps[index];
-  const pct = stepPct(step, tt - step.start);
-  return { done: false, index, step, next: tl.steps[index + 1] || null, pct, watts: Math.round((pct / 100) * ftp), stepLeft: step.end - tt, totalLeft: tl.total - tt };
+  const watts = toWatts(step, stepValue(step, tt - step.start), ftp, scale);
+  const next = tl.steps.slice(index + 1).find((s) => s.dur > 0) || null;
+  return { done: false, index, step, next, watts, pct: watts == null ? null : (watts / ftp) * 100, stepLeft: step.end - tt, totalLeft: tl.total - tt };
+}
+
+/** 课表按 FTP 的逐秒目标功率（自由骑记为 null） */
+export function targetSeries(workout, ftp, scale = 1) {
+  const out = [];
+  for (const s of workout.steps) for (let tau = 0; tau < s.dur; tau++) out.push(toWatts(s, stepValue(s, tau + 0.5), ftp, scale));
+  return out;
+}
+
+/** 预估：总时长、NP、IF、TSS（自由骑步骤不计入 NP/TSS） */
+export function estimateWorkout(workout, ftp, scale = 1) {
+  const series = targetSeries(workout, ftp, scale);
+  const power = series.filter((w) => w != null);
+  const np = normalizedPower(power);
+  const IF = np != null && ftp > 0 ? np / ftp : null;
+  return {
+    total: series.length,
+    freeSec: series.length - power.length,
+    np, if: IF,
+    tss: IF != null ? ((power.length * np * IF) / (ftp * 3600)) * 100 : null,
+  };
 }

@@ -119,6 +119,7 @@ export class Ride {
     this.energyJ = 0;
     this.autoPause = true; // 不踩且几乎停下时停表、不记录
     this.autoPaused = false;
+    this.target = null; // 训练进行中：{ st: 步骤序号, tw: 目标瓦数|null }，随记录点保存
   }
 
   setInput(partial) { Object.assign(this.input, partial); }
@@ -170,6 +171,7 @@ export class Ride {
 
   record() {
     const p = this.route.at(this.dist);
+    const tg = this.target;
     this.samples.push({
       t: Math.round(this.elapsed),
       d: this.dist, lat: p.lat, lon: p.lon, ele: p.ele,
@@ -177,6 +179,7 @@ export class Ride {
       cadence: Math.round(this.input.cadence || 0),
       hr: this.input.heartRate ?? null,
       speed: this.speed,
+      ...(tg ? { st: tg.st, tw: tg.tw } : {}),
     });
   }
 

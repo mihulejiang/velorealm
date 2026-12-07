@@ -42,6 +42,7 @@
     <button data-mode="free" title="自由浏览（拖动地图时自动切换）"><span data-icon="map"></span><span class="lbl">自由</span></button>
   </div>
   <button class="icon-btn" id="btn3d" title="3D 地形"><span data-icon="mountain"></span></button>
+  <button class="icon-btn" id="btnTraining" title="训练：计划、课表库、运动员"><span data-icon="calendar"></span></button>
   <button class="icon-btn" id="btnHistory" title="骑行记录"><span data-icon="history"></span></button>
   <div class="menu-wrap">
     <button class="icon-btn" id="btnBasemap" title="底图"><span data-icon="layers"></span></button>
@@ -61,9 +62,9 @@
         <p class="hint">下坡时再乘这个系数；0% 即下坡按平路给阻力</p>
       </div>
       <div class="field">
-        <div class="field-head"><span>训练计划（ERG）</span></div>
+        <div class="field-head"><span>训练课表（ERG）</span></div>
         <select id="workoutSel" class="select-input"></select>
-        <p class="hint">按 FTP 百分比锁定骑行台功率，路线照常前进；训练结束后恢复坡度模拟</p>
+        <p class="hint">按课表锁定骑行台功率，路线照常前进；训练结束后恢复坡度模拟。课表与计划在顶栏“训练”里管理</p>
       </div>
       <div class="field grid2">
         <label class="row"><span>体重</span><span class="num-input"><input id="riderKg" type="number" min="30" max="150" value="70"><em>kg</em></span></label>
@@ -94,9 +95,18 @@
   <div class="sub"><span id="mWkg">0.0</span><span class="unit">W/kg</span><span class="sep">·</span><span class="unit">均</span><span id="mAvgP">0</span><span class="unit">W</span></div>
   <div class="workout" id="wkBox">
     <div class="wk-head"><span class="eyebrow"><span data-icon="dumbbell" data-size="12"></span><span id="wkName"></span></span><span class="eyebrow" id="wkLeft"></span></div>
-    <div class="wk-main"><span class="wk-target"><b id="wkTarget">--</b><em>W 目标</em></span><span class="wk-step" id="wkStep"></span></div>
+    <div class="wk-main"><span class="wk-target"><b id="wkTarget">--</b><em id="wkTargetLbl">W 目标</em></span><span class="wk-step" id="wkStep"></span></div>
     <div class="wk-strip" id="wkStrip"></div>
     <div class="wk-next" id="wkNext"></div>
+    <div class="wk-ctrl" id="wkCtrl">
+      <button class="mini" data-wk="down" title="强度 −5%（[ 键）"><span data-icon="minus" data-size="12"></span></button>
+      <b id="wkScale" title="训练强度（按课表目标的百分比）">100%</b>
+      <button class="mini" data-wk="up" title="强度 +5%（] 键）"><span data-icon="plus" data-size="12"></span></button>
+      <span class="wk-gap"></span>
+      <button class="mini txt" data-wk="mode" id="wkMode" title="ERG：骑行台锁定目标功率；坡度：按路线坡度给阻力，目标由你自己控制">ERG</button>
+      <button class="mini txt" data-wk="extend" title="当前步骤延长 1 分钟">+1′</button>
+      <button class="mini" data-wk="skip" title="跳过当前步骤"><span data-icon="skip-forward" data-size="12"></span></button>
+    </div>
   </div>
   <div class="kpis">
     <div class="kpi"><span class="eyebrow"><i class="swatch cad"></i>踏频</span><span><b id="mCad">0</b><em>rpm</em></span></div>
@@ -152,6 +162,19 @@
   <div class="drawer-head"><span><span data-icon="terminal"></span>设备日志</span><button class="icon-btn" id="btnLogClose" title="关闭"><span data-icon="x"></span></button></div>
   <div class="log" id="log"></div>
 </aside>
+
+<!-- 训练面板：计划、课表库、运动员 -->
+<section class="panel" id="trainPanel" aria-label="训练">
+  <div class="panel-head">
+    <span class="panel-title"><span data-icon="calendar"></span>训练</span>
+    <div class="segmented" id="trainTabs" role="tablist">
+      <button data-tab="plan" class="active">计划</button><button data-tab="library">课表库</button><button data-tab="athlete">运动员</button>
+    </div>
+    <button class="icon-btn" id="btnTrainClose" title="关闭（Esc）"><span data-icon="x"></span></button>
+  </div>
+  <div class="panel-body" id="trainBody"></div>
+  <input type="file" id="wkFile" accept=".zwo,.erg,.mrc,.txt" hidden>
+</section>
 
 <!-- 骑行记录抽屉 -->
 <aside class="drawer glass" id="historyDrawer">

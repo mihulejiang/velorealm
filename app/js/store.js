@@ -2,7 +2,9 @@
 //   kv     — 进行中骑行的存档（意外关闭后恢复）
 //   rides  — 已完成骑行的历史（个人最好、幽灵骑手、重新导出）
 //   routes — 用户导入的路线（GPX 生成）
-const DB = 'velorealm', VERSION = 2, KEY = 'currentRide';
+//   workouts — 用户课表（自建、导入）
+//   plans  — 训练计划（某天安排某个课表），按日期建索引
+const DB = 'velorealm', VERSION = 3, KEY = 'currentRide';
 
 let dbp = null;
 function db() {
@@ -13,6 +15,8 @@ function db() {
       if (!d.objectStoreNames.contains('kv')) d.createObjectStore('kv');
       if (!d.objectStoreNames.contains('rides')) d.createObjectStore('rides', { keyPath: 'id' }).createIndex('routeId', 'routeId');
       if (!d.objectStoreNames.contains('routes')) d.createObjectStore('routes', { keyPath: 'id' });
+      if (!d.objectStoreNames.contains('workouts')) d.createObjectStore('workouts', { keyPath: 'id' });
+      if (!d.objectStoreNames.contains('plans')) d.createObjectStore('plans', { keyPath: 'id' }).createIndex('date', 'date');
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -43,3 +47,12 @@ export const deleteHistory = (id) => tx('rides', 'readwrite', (s) => s.delete(id
 export const putRoute = (json) => tx('routes', 'readwrite', (s) => s.put(json));
 export const listRoutes = () => tx('routes', 'readonly', (s) => s.getAll());
 export const deleteRoute = (id) => tx('routes', 'readwrite', (s) => s.delete(id));
+
+export const putWorkout = (w) => tx('workouts', 'readwrite', (s) => s.put(w));
+export const listWorkouts = () => tx('workouts', 'readonly', (s) => s.getAll());
+export const deleteWorkout = (id) => tx('workouts', 'readwrite', (s) => s.delete(id));
+
+export const putPlan = (p) => tx('plans', 'readwrite', (s) => s.put(p));
+export const listPlans = () => tx('plans', 'readonly', (s) => s.getAll());
+export const plansBetween = (from, to) => tx('plans', 'readonly', (s) => s.index('date').getAll(IDBKeyRange.bound(from, to)));
+export const deletePlan = (id) => tx('plans', 'readwrite', (s) => s.delete(id));

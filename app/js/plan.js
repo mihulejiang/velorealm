@@ -1,0 +1,73 @@
+// 训练计划与日历：按周汇总计划课表、完成情况与负荷。纯函数，不依赖 DOM。
+// 计划：{ id, date: 'YYYY-MM-DD', workoutId, note }；完成情况不单独保存，由当天带同一课表的骑行记录推算。
+// 负荷只算计划本身（预估 TSS）和 VeloRealm 里完成的骑行；完整的体能曲线（CTL/ATL/TSB）在 VeloTrace 看（2026-12-06 用户已同意）。
+import { isoDate, ftpOn } from './athlete.js';
+import { estimateWorkout, findWorkout } from './workout.js';
+import { rideStats } from './stats.js';
+
+/** 某日所在周的周一 */
+export function weekStart(date) {
+  const d = new Date(`${date}T12:00:00`);
+  d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+  return isoDate(d);
+}
+export function addDays(date, n) {
+  const d = new Date(`${date}T12:00:00`);
+  d.setDate(d.getDate() + n);
+  return isoDate(d);
+}
+export const weekDays = (monday) => Array.from({ length: 7 }, (_, i) => addDays(monday, i));
+
+/** 骑行记录的本地日期 */
+export const rideDate = (rec) => isoDate(new Date(rec.startWall));
+
+const rideLoadCache = new Map();
+/** 骑行记录的 TSS（按记录里当时的 FTP；缓存） */
+export function rideLoad(rec, fallbackFtp) {
+  const key = `${rec.id}|${rec.ftp || fallbackFtp}`;
+  if (!rideLoadCache.has(key)) {
+    const st = rideStats(rec.samples || [], rec.ftp || fallbackFtp);
+    rideLoadCache.set(key, { tss: st.tss, np: st.np, if: st.if, sec: st.seconds });
+  }
+  return rideLoadCache.get(key);
+}
+
+/**
+ * 一周的计划视图。
+ * @param {{monday: string, plans: object[], rides: object[], library: object[], ftpHistory: object[], ftp: number}} p
+ * @returns {{days: {date: string, items: object[], extra: object[]}[], totals: {plannedSec, plannedTss, doneSec, doneTss, plannedN, doneN}}}
+ */
+export function planWeek({ monday, plans, rides, library, ftpHistory, ftp }) {
+  const dates = weekDays(monday);
+  const totals = { plannedSec: 0, plannedTss: 0, doneSec: 0, doneTss: 0, plannedN: 0, doneN: 0 };
+  const days = dates.map((date) => {
+    const dayFtp = ftpOn(ftpHistory, date, ftp);
+    const dayRides = rides.filter((r) => rideDate(r) === date).sort((a, b) => a.startWall.localeCompare(b.startWall));
+    const used = new Set();
+    const items = plans.filter((p) => p.date === date).sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.id.localeCompare(b.id)).map((plan) => {
+      const workout = findWorkout(plan.workoutId, library);
+      const est = workout ? estimateWorkout(workout, dayFtp) : null;
+      const ride = dayRides.find((r) => !used.has(r.id) && r.workout?.id === plan.workoutId) || null;
+      if (ride) used.add(ride.id);
+      totals.plannedN++;
+      if (est) { totals.plannedSec += est.total; totals.plannedTss += est.tss || 0; }
+      return { plan, workout, est, ride, load: ride ? rideLoad(ride, dayFtp) : null };
+    });
+    const extra = dayRides.filter((r) => !used.has(r.id)).map((ride) => ({ ride, load: rideLoad(ride, dayFtp) }));
+    for (const x of [...items.filter((i) => i.ride), ...extra]) {
+      totals.doneN++;
+      totals.doneSec += x.load.sec;
+      totals.doneTss += x.load.tss || 0;
+    }
+    return { date, ftp: dayFtp, items, extra };
+  });
+  return { days, totals };
+}
+
+/** 某天待完成的第一个计划（用于出发前默认选中）；没有时返回 null */
+export function pendingPlanFor(date, plans, rides, library) {
+  const done = new Set(rides.filter((r) => rideDate(r) === date).map((r) => r.workout?.id).filter(Boolean));
+  return plans.filter((p) => p.date === date).find((p) => findWorkout(p.workoutId, library) && !done.has(p.workoutId)) || null;
+}
+
+export const newPlanId = (now = Date.now()) => `p-${now.toString(36)}-${Math.floor(Math.random() * 1e4).toString(36)}`;
