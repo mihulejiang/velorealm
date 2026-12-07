@@ -3,3 +3,6 @@ tools/.cache/
 __pycache__/
 .DS_Store
 node_modules/
+
+# 桌面版构建产物
+build/

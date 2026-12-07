@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'">
+<title>选择蓝牙设备</title>
+<style>
+  :root { color-scheme: dark; --bg: #111311; --fg: #e8ebe8; --muted: #8a918a; --line: rgb(255 255 255 / .08); --primary: #5dcaa5; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px; font: 13px/1.45 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    color: var(--fg); background: var(--bg); display: flex; flex-direction: column; height: 100vh; }
+  h1 { font-size: 14px; font-weight: 600; margin: 0 0 4px; }
+  .hint { color: var(--muted); margin: 0 0 12px; }
+  ul { list-style: none; margin: 0; padding: 0; flex: 1; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
+  li { padding: 9px 12px; border-bottom: 1px solid var(--line); cursor: pointer; display: flex; justify-content: space-between; gap: 8px; }
+  li:last-child { border-bottom: 0; }
+  li:hover { background: rgb(255 255 255 / .04); }
+  li.selected { background: color-mix(in oklab, var(--primary) 18%, transparent); }
+  li .id { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .empty { color: var(--muted); padding: 12px; cursor: default; }
+  .empty:hover { background: none; }
+  .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+  button { font: inherit; padding: 6px 14px; border-radius: 6px; border: 1px solid var(--line); background: rgb(255 255 255 / .06); color: var(--fg); cursor: pointer; }
+  button.primary { background: var(--primary); color: #04342c; border-color: transparent; font-weight: 600; }
+  button:disabled { opacity: .45; cursor: default; }
+</style>
+</head>
+<body>
+<h1>选择蓝牙设备</h1>
+<p class="hint" id="hint">正在搜索附近的设备…请确认设备已唤醒且没有连接到其他 App。</p>
+<ul id="list"><li class="empty">尚未发现设备</li></ul>
+<div class="actions">
+  <button id="cancel">取消</button>
+  <button id="connect" class="primary" disabled>连接</button>
+</div>
+<script src="chooser.js"></script>
+</body>
+</html>
