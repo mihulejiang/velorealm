@@ -24,6 +24,9 @@ export function gradeColor(g) {
 
 function buildStyle(basemapId, terrain, exaggeration) {
   const b = BASEMAPS[basemapId] ?? BASEMAPS.satellite;
+  const sky = basemapId === 'dark'
+    ? { 'sky-color': '#0d1320', 'horizon-color': '#182233', 'fog-color': '#141922', 'sky-horizon-blend': 0.55, 'horizon-fog-blend': 0.75, 'fog-ground-blend': 0.85 }
+    : { 'sky-color': '#7fa7d6', 'horizon-color': '#d9e4ef', 'fog-color': '#c9d6e3', 'sky-horizon-blend': 0.6, 'horizon-fog-blend': 0.8, 'fog-ground-blend': 0.85 };
   return {
     version: 8,
     sources: {
@@ -38,7 +41,7 @@ function buildStyle(basemapId, terrain, exaggeration) {
         paint: { 'hillshade-exaggeration': basemapId === 'dark' ? 0.35 : 0.4, 'hillshade-shadow-color': '#0f172a', 'hillshade-highlight-color': '#ffffff' } },
     ],
     terrain: terrain ? { source: 'dem', exaggeration } : undefined,
-    sky: { 'sky-color': '#7fa7d6', 'horizon-color': '#d9e4ef', 'fog-color': '#c9d6e3', 'sky-horizon-blend': 0.6, 'horizon-fog-blend': 0.8, 'fog-ground-blend': 0.85 },
+    sky,
   };
 }
 
@@ -78,7 +81,24 @@ export class RideMap extends EventTarget {
       canvasContextAttributes: { antialias: true },
     });
     this.map.addControl(new maplibregl.AttributionControl({ compact: true }), 'bottom-right');
-    this.ready = new Promise((resolve) => this.map.once('load', resolve));
+    this.ready = new Promise((resolve) => {
+      let settled = false;
+      const done = (reason) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.dispatchEvent(new CustomEvent('loading', { detail: { loading: false } }));
+        resolve(reason);
+      };
+      // 离线或瓦片超时时绝不永久阻塞 boot()，5 秒兜底放行，同时 style.load 就绪即可提前放行
+      const timer = setTimeout(() => done('timeout'), 5000);
+      this.map.once('load', () => done('load'));
+      this.map.once('style.load', () => done('style'));
+      this.map.on('error', (e) => {
+        const msg = String(e?.error?.message || e?.error || '');
+        if (!settled && /webgl|context|style/i.test(msg)) done('error');
+      });
+    });
     // 用户手动拖动 / 缩放 / 旋转时，镜头交还给用户
     const release = (e) => { if (e.originalEvent && this.mode !== 'free') this.setMode('free', true); };
     ['dragstart', 'rotatestart', 'pitchstart'].forEach((ev) => this.map.on(ev, release));
@@ -161,9 +181,11 @@ export class RideMap extends EventTarget {
     this.gradeGradient = ['interpolate', ['linear'], ['line-progress'], ...dedup];
     this.geojson = { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: route.lon.map((lon, i) => [lon, route.lat[i]]) } };
     await this.ready;
-    this.addRouteLayers();
-    this.marker.setLngLat([route.lon[0], route.lat[0]]).addTo(this.map);
-    this.overview();
+    try {
+      this.addRouteLayers();
+      this.marker.setLngLat([route.lon[0], route.lat[0]]).addTo(this.map);
+      this.overview();
+    } catch { /* 离线或地图初始化异常时仍允许骑行继续 */ }
   }
 
   addRouteLayers() {
@@ -192,18 +214,20 @@ export class RideMap extends EventTarget {
 
   doneGradient(frac) {
     const f = Math.min(0.9999, Math.max(0.0001, frac));
-    return ['step', ['line-progress'], 'rgba(93,202,165,0.95)', f, 'rgba(93,202,165,0)'];
+    return ['step', ['line-progress'], 'rgba(91,155,255,0.95)', f, 'rgba(91,155,255,0)'];
   }
 
   /** 全路线概览 */
   overview(duration = 900) {
     if (!this.route) return;
-    const lons = this.route.lon, lats = this.route.lat;
-    const bounds = [[Math.min(...lons), Math.min(...lats)], [Math.max(...lons), Math.max(...lats)]];
-    // 边距随窗口变化：两侧让出指标卡，底部让出剖面栏
-    const { clientWidth: w, clientHeight: h } = this.map.getContainer();
-    const side = Math.round(Math.min(300, w * 0.26)), bottom = Math.round(Math.min(220, h * 0.24));
-    this.map.fitBounds(bounds, { padding: { top: Math.round(Math.min(110, h * 0.14)), bottom, left: side, right: side }, pitch: 50, bearing: -18, duration });
+    try {
+      const lons = this.route.lon, lats = this.route.lat;
+      const bounds = [[Math.min(...lons), Math.min(...lats)], [Math.max(...lons), Math.max(...lats)]];
+      // 边距随窗口变化：两侧让出指标卡，底部让出剖面栏
+      const { clientWidth: w, clientHeight: h } = this.map.getContainer();
+      const side = Math.round(Math.min(300, w * 0.26)), bottom = Math.round(Math.min(220, h * 0.24));
+      this.map.fitBounds(bounds, { padding: { top: Math.round(Math.min(110, h * 0.14)), bottom, left: side, right: side }, pitch: 50, bearing: -18, duration });
+    } catch { /* 忽略离线或未就绪容器尺寸异常 */ }
   }
 
   /** 每帧调用：dist 为平滑后的骑手位置（米），dt 秒 */

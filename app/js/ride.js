@@ -129,10 +129,13 @@ export class PowerSmoother {
   constructor(windowMs = 3000) {
     this.windowMs = windowMs;
     this.buf = []; // { t, w }
+    this.zeroSince = null;
   }
-  reset() { this.buf = []; }
+  reset() { this.buf = []; this.zeroSince = null; }
   push(watts, nowMs) {
     const w = Math.max(0, Number(watts) || 0);
+    if (w > 0) this.zeroSince = null;
+    else if (this.zeroSince == null) this.zeroSince = nowMs;
     this.buf.push({ t: nowMs, w });
     this.prune(nowMs);
   }
@@ -144,14 +147,48 @@ export class PowerSmoother {
     this.prune(nowMs);
     if (!this.buf.length) return 0;
     if (this.windowMs <= 0) return this.buf.at(-1).w;
-    // 最近 1.5 s 内全是 0 时快速归零
-    const zeroCut = nowMs - 1500;
-    const recent = this.buf.filter((x) => x.t >= zeroCut);
-    if (recent.length && recent.every((x) => x.w === 0) && this.buf.at(-1).w === 0) return 0;
+    // 连续 0 W 持续满 1.5 s 才快速归零，避免 1 Hz 骑行台单个 0 W 包被过早归零
+    if (this.zeroSince != null && this.buf.at(-1).w === 0 && nowMs - this.zeroSince >= 1500) return 0;
     let sum = 0;
     for (const x of this.buf) sum += x.w;
     return sum / this.buf.length;
   }
+}
+
+/**
+ * 计算前方 count 段（默认 10 × 100 m = 1 km）的平均坡度。
+ * 续骑模式沿 atTrack 采样（环线绕圈、单向线折返）；普通模式越出路线边界返回 null（不计入均值）。
+ */
+export function aheadGrades(route, dist, continueAfterEnd = false, count = 10, stepM = 100) {
+  const out = [];
+  if (!route || !(route.length > 0)) return Array.from({ length: count }, () => null);
+  if (continueAfterEnd || dist > route.length) {
+    const sub = 5;
+    const subStep = stepM / sub;
+    for (let k = 0; k < count; k++) {
+      let gSum = 0;
+      for (let j = 0; j < sub; j++) gSum += route.atTrack(dist + k * stepM + (j + 0.5) * subStep).grade;
+      out.push(gSum / sub);
+    }
+    return out;
+  }
+  const trk = route.atTrack(dist);
+  for (let k = 0; k < count; k++) {
+    const a = trk.routeDist + k * stepM * trk.dir;
+    if ((trk.dir > 0 && a >= route.length) || (trk.dir < 0 && a <= 0)) { out.push(null); continue; }
+    const b = trk.dir > 0 ? Math.min(route.length, a + stepM) : Math.max(0, a - stepM);
+    const span = Math.abs(b - a);
+    if (span < 5) { out.push(null); continue; }
+    out.push(((route.at(b).ele - route.at(a).ele) / span) * 100);
+  }
+  return out;
+}
+
+/** ERG 防锁死保护（螺旋死锁）：暂停、自动暂停、未出发、数据超时或踏频归零超 3 s 时暂缓下发目标功率 */
+export function shouldSuspendErg({ paused = false, autoPaused = false, started = false, dataAgeMs = 0, zeroCadenceMs = 0 } = {}) {
+  if (paused || autoPaused || !started) return true;
+  if (dataAgeMs > 3000 || zeroCadenceMs > 3000) return true;
+  return false;
 }
 
 const escapeXml = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c]);
@@ -167,7 +204,10 @@ export class Ride {
     this.started = false;
     this.finished = false;
     this.routeCompleted = false; // 是否已至少骑完一次路线
+    this.routeFinishElapsed = null; // 首次通过路线终点时的用时（s），供 PB 比较
+    this.extended = false; // 已在续骑模式下越过终点，之后不再自动结束或截断距离
     this.continueAfterEnd = false; // 课表未结束时，到达路线终点不强制完赛而是无缝续骑
+    this.eleGain = 0; // 累计爬升（含续骑阶段）
     this.startWall = null;
     this.samples = [];
     this.nextSampleAt = 0;
@@ -200,8 +240,11 @@ export class Ride {
     const pos = this.route.atTrack(this.dist);
     this.speed = step(this.speed, power, pos.grade, pos.ele, dt, this.rider);
     const prev = this.dist;
-    const nextDist = this.dist + this.speed * dt;
-    this.dist = this.continueAfterEnd ? nextDist : Math.min(this.route.length, nextDist);
+    const nextDist = Math.max(prev, this.dist + this.speed * dt);
+    const keepGoing = this.continueAfterEnd || this.extended || (this.routeCompleted && prev >= this.route.length);
+    this.dist = keepGoing ? nextDist : Math.min(this.route.length, nextDist);
+    const nextPos = this.route.atTrack(this.dist);
+    if (nextPos.ele > pos.ele) this.eleGain += nextPos.ele - pos.ele;
     if (this.speed > 0.3 || power > 0) this.moving += dt;
     this.energyJ += Math.max(0, power) * dt;
 
@@ -212,16 +255,22 @@ export class Ride {
       if (rec.start != null && rec.end == null && this.dist >= s.end_m) rec.end = this.crossTime(prev, s.end_m, dt);
     }
 
+    if (this.dist >= this.route.length) {
+      if (this.routeFinishElapsed == null) this.routeFinishElapsed = this.crossTime(prev, this.route.length, dt);
+      this.routeCompleted = true;
+      if (keepGoing) {
+        this.extended = true;
+      } else {
+        this.finished = true;
+      }
+    }
+
     if (this.elapsed >= this.nextSampleAt) {
       this.record();
       this.nextSampleAt += 1;
     }
-    if (this.dist >= this.route.length) {
-      this.routeCompleted = true;
-      if (!this.continueAfterEnd) {
-        this.finished = true;
-        this.record(true);
-      }
+    if (this.finished) {
+      this.record(true);
     }
   }
 
@@ -244,8 +293,8 @@ export class Ride {
     const item = {
       t: Math.round(this.elapsed),
       d: this.dist, lat: p.lat, lon: p.lon, ele: p.ele,
-      power: Math.round(this.input.power || 0),
-      cadence: Math.round(this.input.cadence || 0),
+      power: Math.max(0, Math.round(this.input.power || 0)),
+      cadence: Math.max(0, Math.round(this.input.cadence || 0)),
       hr: this.input.heartRate ?? null,
       speed: this.speed,
       ...(tg ? { st: tg.st, tw: tg.tw } : {}),
@@ -271,6 +320,7 @@ export class Ride {
       v: 1, routeId: this.route.id, savedAt: Date.now(),
       rider: this.rider, dist: this.dist, speed: this.speed, moving: this.moving, elapsed: this.elapsed,
       started: this.started, finished: this.finished, routeCompleted: this.routeCompleted,
+      routeFinishElapsed: this.routeFinishElapsed, extended: this.extended, eleGain: this.eleGain,
       startWall: this.startWall?.toISOString() ?? null,
       samples: this.samples, nextSampleAt: this.nextSampleAt, segmentTimes: this.segmentTimes, energyJ: this.energyJ,
     };
@@ -278,9 +328,21 @@ export class Ride {
 
   static restore(route, snap) {
     if (snap?.v !== 1 || snap.routeId !== route.id) throw new Error('快照与路线不匹配');
+    if (!Number.isFinite(snap.dist) || !Number.isFinite(snap.elapsed) || !Array.isArray(snap.samples)) throw new Error('快照数据损坏');
     const ride = new Ride(route, snap.rider);
     for (const k of ['dist', 'speed', 'moving', 'elapsed', 'started', 'finished', 'samples', 'nextSampleAt', 'segmentTimes', 'energyJ']) ride[k] = snap[k];
     ride.routeCompleted = !!snap.routeCompleted || ride.dist >= route.length;
+    ride.extended = !!snap.extended || (ride.routeCompleted && ride.dist > route.length);
+    ride.routeFinishElapsed = Number.isFinite(snap.routeFinishElapsed)
+      ? snap.routeFinishElapsed
+      : (ride.routeCompleted && !ride.extended ? ride.elapsed : null);
+    if (Number.isFinite(snap.eleGain)) {
+      ride.eleGain = snap.eleGain;
+    } else {
+      let g = 0;
+      for (let i = 1; i < ride.samples.length; i++) g += Math.max(0, (ride.samples[i].ele || 0) - (ride.samples[i - 1].ele || 0));
+      ride.eleGain = g;
+    }
     ride.startWall = snap.startWall ? new Date(snap.startWall) : null;
     return ride;
   }

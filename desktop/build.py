@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -30,7 +31,15 @@ OUT = ROOT / "build" / "desktop"
 IS_MAC = sys.platform == "darwin"
 IS_WIN = os.name == "nt"
 NAME = "VeloRealm"
+BUNDLE_ID = "io.github.velorealm.desktop"
+MIN_MACOS_VERSION = "14.0"
+APP_CATEGORY = "public.app-category.healthcare-fitness"
 BLUETOOTH_USAGE = "VeloRealm 通过蓝牙连接骑行台和心率带。"
+UNUSED_MAC_USAGE_KEYS = (
+    "NSCameraUsageDescription",
+    "NSMicrophoneUsageDescription",
+    "NSAudioCaptureUsageDescription",
+)
 #: 网页应用中不随包分发的内容（测试与开发说明）
 APP_IGNORE = shutil.ignore_patterns("test", "package.json", "node_modules", ".DS_Store")
 #: 每条预置路线随包分发的文件：运行时数据与来源署名（ODbL 等）
@@ -75,7 +84,7 @@ def package_electron(content: Path, app_version: str) -> Path:
     run(npm, "ci", "--no-audit", "--no-fund", cwd=SHELL)
     target = "win32" if IS_WIN else "darwin"
     icon = ROOT / "desktop" / ("icon.ico" if IS_WIN else "icon.icns")
-    mac_only = [] if IS_WIN else ["--app-bundle-id=io.github.velorealm.desktop"]
+    mac_only = [] if IS_WIN else [f"--app-bundle-id={BUNDLE_ID}"]
     run(
         npx,
         "--no-install",
@@ -100,12 +109,33 @@ def package_electron(content: Path, app_version: str) -> Path:
     return app_dir
 
 
+def patch_mac_plist(plist_path: Path) -> None:
+    """调整 macOS Info.plist：中文蓝牙说明、应用分类、最低系统版本、清理无关权限并注册 velorealm://。"""
+    with plist_path.open("rb") as f:
+        data = plistlib.load(f)
+    data["NSBluetoothAlwaysUsageDescription"] = BLUETOOTH_USAGE
+    data["NSBluetoothPeripheralUsageDescription"] = BLUETOOTH_USAGE
+    data["LSApplicationCategoryType"] = APP_CATEGORY
+    data["LSMinimumSystemVersion"] = MIN_MACOS_VERSION
+    for key in UNUSED_MAC_USAGE_KEYS:
+        data.pop(key, None)
+    url_types = list(data.get("CFBundleURLTypes") or [])
+    if not any("velorealm" in (entry.get("CFBundleURLSchemes") or []) for entry in url_types if isinstance(entry, dict)):
+        url_types.append(
+            {
+                "CFBundleURLName": BUNDLE_ID,
+                "CFBundleURLSchemes": ["velorealm"],
+            }
+        )
+    data["CFBundleURLTypes"] = url_types
+    with plist_path.open("wb") as f:
+        plistlib.dump(data, f, sort_keys=False)
+
+
 def package_mac(app_dir: Path, app_version: str) -> Path:
     bundle = app_dir / f"{NAME}.app"
     plist = bundle / "Contents" / "Info.plist"
-    # Electron 自带的蓝牙用途说明是通用英文，换成具体用途；系统首次请求蓝牙权限时显示
-    for key in ("NSBluetoothAlwaysUsageDescription", "NSBluetoothPeripheralUsageDescription"):
-        run("plutil", "-replace", key, "-string", BLUETOOTH_USAGE, plist)
+    patch_mac_plist(plist)
     run("codesign", "--force", "--deep", "--sign", "-", bundle)  # ad-hoc 签名：arm64 可执行文件必须带签名
     dmg = OUT / f"{NAME}-{app_version}-macos-{arch()}.dmg"
     run("hdiutil", "create", "-volname", NAME, "-srcfolder", bundle, "-ov", "-format", "UDZO", dmg)

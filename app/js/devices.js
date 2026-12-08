@@ -30,6 +30,15 @@ export function clampTargetPower(watts, powerRange) {
   return w;
 }
 
+function waitCancelable(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) { resolve(); return; }
+    const onAbort = () => { clearTimeout(t); resolve(); };
+    const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /** 蓝牙 FTMS 骑行台 */
 export class FtmsTrainer extends Device {
   constructor() {
@@ -42,18 +51,42 @@ export class FtmsTrainer extends Device {
     this.powerRange = null;
     this.userDisconnect = false;
     this._ac = null;
+    this._devAc = null;
+    this._reconnecting = false;
+  }
+
+  _clearPending() {
+    if (!this.pending) return;
+    clearTimeout(this.pending.timer);
+    const { resolve } = this.pending;
+    this.pending = null;
+    resolve(null);
   }
 
   async connect() {
     this.userDisconnect = false;
+    this._devAc?.abort();
+    this._devAc = null;
     this.status('connecting', '选择骑行台…');
     this.device = await navigator.bluetooth.requestDevice({
       filters: [{ services: [UUID.FTMS_SERVICE] }],
       optionalServices: [UUID.FTMS_SERVICE],
     });
     this.name = this.device.name || '骑行台';
-    this.device.addEventListener('gattserverdisconnected', () => this.onDisconnected());
-    await this.setup();
+    this._devAc = new AbortController();
+    this.device.addEventListener('gattserverdisconnected', () => this.onDisconnected(), { signal: this._devAc.signal });
+    try {
+      await this.setup();
+    } catch (e) {
+      this.userDisconnect = true;
+      this._ac?.abort();
+      this._devAc?.abort();
+      this._devAc = null;
+      this._clearPending();
+      this.cp = null;
+      try { if (this.device?.gatt?.connected) this.device.gatt.disconnect(); } catch { /* ignore */ }
+      throw e;
+    }
   }
 
   async setup() {
@@ -88,7 +121,8 @@ export class FtmsTrainer extends Device {
     await bikeData.startNotifications();
 
     const ctl = await this.command(encodeRequestControl());
-    if (ctl && !ctl.ok) throw new Error(`骑行台拒绝控制：${ctl.text}`);
+    if (!ctl) throw new Error('骑行台未响应控制请求（超时或写入失败）');
+    if (!ctl.ok) throw new Error(`骑行台拒绝控制：${ctl.text}`);
     await this.command(encodeStart());
     this.status('connected', this.name);
   }
@@ -151,21 +185,40 @@ export class FtmsTrainer extends Device {
 
   async onDisconnected() {
     this._ac?.abort();
+    this._clearPending();
     this.cp = null;
-    if (this.userDisconnect) { this.status('disconnected', '已断开'); return; }
-    for (let i = 1; i <= 5; i++) {
-      this.status('reconnecting', `连接中断，重连第 ${i} 次…`);
-      await new Promise((r) => setTimeout(r, 1000 * i));
-      if (this.userDisconnect) { this.status('disconnected', '已断开'); return; }
-      try { await this.setup(); return; } catch (e) { this.log('err', `重连失败：${e.message}`); }
+    const devSignal = this._devAc?.signal;
+    if (this.userDisconnect || !devSignal || devSignal.aborted) {
+      this._devAc?.abort();
+      this._devAc = null;
+      this.status('disconnected', '已断开');
+      return;
     }
-    this.status('disconnected', '重连失败');
+    if (this._reconnecting) return;
+    this._reconnecting = true;
+    try {
+      for (let i = 1; i <= 5; i++) {
+        this.status('reconnecting', `连接中断，重连第 ${i} 次…`);
+        await waitCancelable(1000 * i, devSignal);
+        if (this.userDisconnect || !devSignal || devSignal.aborted) { this.status('disconnected', '已断开'); return; }
+        try { await this.setup(); return; } catch (e) { this.log('err', `重连失败：${e.message}`); }
+        if (this.userDisconnect || !devSignal || devSignal.aborted) { this.status('disconnected', '已断开'); return; }
+      }
+      this._devAc?.abort();
+      this._devAc = null;
+      this.status('disconnected', '重连失败');
+    } finally {
+      this._reconnecting = false;
+    }
   }
 
   disconnect() {
     this.userDisconnect = true;
     this._ac?.abort();
-    if (this.pending) { clearTimeout(this.pending.timer); this.pending.resolve(null); this.pending = null; }
+    this._devAc?.abort();
+    this._devAc = null;
+    this._clearPending();
+    this.cp = null;
     this.device?.gatt?.connected && this.device.gatt.disconnect();
     this.status('disconnected', '已断开');
   }
@@ -173,14 +226,34 @@ export class FtmsTrainer extends Device {
 
 /** 蓝牙心率带（支持意外断线自动重连） */
 export class HeartRateMonitor extends Device {
-  constructor() { super(); this.kind = 'hr'; this.state = 'disconnected'; this.userDisconnect = false; this._ac = null; }
+  constructor() {
+    super();
+    this.kind = 'hr';
+    this.state = 'disconnected';
+    this.userDisconnect = false;
+    this._ac = null;
+    this._devAc = null;
+    this._reconnecting = false;
+  }
   async connect() {
     this.userDisconnect = false;
+    this._devAc?.abort();
+    this._devAc = null;
     this.status('connecting', '选择心率带…');
     this.device = await navigator.bluetooth.requestDevice({ filters: [{ services: [UUID.HR_SERVICE] }] });
     this.name = this.device.name || '心率带';
-    this.device.addEventListener('gattserverdisconnected', () => this.onDisconnected());
-    await this.setup();
+    this._devAc = new AbortController();
+    this.device.addEventListener('gattserverdisconnected', () => this.onDisconnected(), { signal: this._devAc.signal });
+    try {
+      await this.setup();
+    } catch (e) {
+      this.userDisconnect = true;
+      this._ac?.abort();
+      this._devAc?.abort();
+      this._devAc = null;
+      try { if (this.device?.gatt?.connected) this.device.gatt.disconnect(); } catch { /* ignore */ }
+      throw e;
+    }
   }
   async setup() {
     this._ac?.abort();
@@ -199,18 +272,35 @@ export class HeartRateMonitor extends Device {
   }
   async onDisconnected() {
     this._ac?.abort();
-    if (this.userDisconnect) { this.status('disconnected', '已断开'); return; }
-    for (let i = 1; i <= 5; i++) {
-      this.status('reconnecting', `心率带中断，重连第 ${i} 次…`);
-      await new Promise((r) => setTimeout(r, 1000 * i));
-      if (this.userDisconnect) { this.status('disconnected', '已断开'); return; }
-      try { await this.setup(); return; } catch (e) { this.log('err', `心率带重连失败：${e.message}`); }
+    const devSignal = this._devAc?.signal;
+    if (this.userDisconnect || !devSignal || devSignal.aborted) {
+      this._devAc?.abort();
+      this._devAc = null;
+      this.status('disconnected', '已断开');
+      return;
     }
-    this.status('disconnected', '心率带重连失败');
+    if (this._reconnecting) return;
+    this._reconnecting = true;
+    try {
+      for (let i = 1; i <= 5; i++) {
+        this.status('reconnecting', `心率带中断，重连第 ${i} 次…`);
+        await waitCancelable(1000 * i, devSignal);
+        if (this.userDisconnect || !devSignal || devSignal.aborted) { this.status('disconnected', '已断开'); return; }
+        try { await this.setup(); return; } catch (e) { this.log('err', `心率带重连失败：${e.message}`); }
+        if (this.userDisconnect || !devSignal || devSignal.aborted) { this.status('disconnected', '已断开'); return; }
+      }
+      this._devAc?.abort();
+      this._devAc = null;
+      this.status('disconnected', '心率带重连失败');
+    } finally {
+      this._reconnecting = false;
+    }
   }
   disconnect() {
     this.userDisconnect = true;
     this._ac?.abort();
+    this._devAc?.abort();
+    this._devAc = null;
     this.device?.gatt?.connected && this.device.gatt.disconnect();
     this.status('disconnected', '已断开');
   }

@@ -168,8 +168,9 @@ export function workoutToText(steps) {
 }
 
 // ---------- 文件导入 ----------
-const xmlText = (s) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&').trim();
-const attrs = (s) => Object.fromEntries([...s.matchAll(/(\w+)\s*=\s*"([^"]*)"/g)].map((m) => [m[1].toLowerCase(), m[2]]));
+const XML_ENTITIES = { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' };
+const xmlText = (s) => s.replace(/&(lt|gt|quot|apos|amp);/g, (_, e) => XML_ENTITIES[e]).trim();
+const attrs = (s) => Object.fromEntries([...s.matchAll(/(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)].map((m) => [m[1].toLowerCase(), m[2] ?? m[3]]));
 
 /** Zwift .zwo（功率为 FTP 的小数） */
 export function parseZwo(xml) {

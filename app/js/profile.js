@@ -88,9 +88,9 @@ export class Profile {
     // 计时段
     for (const s of r.segments) {
       if (!s.timed) continue;
-      c.fillStyle = 'rgba(93,202,165,.10)';
+      c.fillStyle = 'rgba(91,155,255,.12)';
       c.fillRect(X(s.start_m), pad.t, X(s.end_m) - X(s.start_m), base - pad.t);
-      c.strokeStyle = 'rgba(93,202,165,.7)'; c.setLineDash([3, 3]);
+      c.strokeStyle = 'rgba(91,155,255,.72)'; c.setLineDash([3, 3]);
       [s.start_m, s.end_m].forEach((m) => { c.beginPath(); c.moveTo(Math.round(X(m)) + 0.5, pad.t); c.lineTo(Math.round(X(m)) + 0.5, base); c.stroke(); });
       c.setLineDash([]);
     }
@@ -105,10 +105,10 @@ export class Profile {
     // 骑手（超路线长度续骑时映射到折返/绕圈位置，避免跑出画布）
     const p = r.atTrack(this.dist);
     const px = X(p.routeDist), py = Y(p.ele);
-    c.strokeStyle = 'rgba(93,202,165,.5)'; c.lineWidth = 1;
+    c.strokeStyle = 'rgba(91,155,255,.55)'; c.lineWidth = 1;
     c.beginPath(); c.moveTo(px, py); c.lineTo(px, base); c.stroke();
-    c.fillStyle = 'rgba(93,202,165,.25)'; c.beginPath(); c.arc(px, py, 9, 0, Math.PI * 2); c.fill();
-    c.fillStyle = '#5dcaa5'; c.strokeStyle = '#fff'; c.lineWidth = 2;
+    c.fillStyle = 'rgba(91,155,255,.26)'; c.beginPath(); c.arc(px, py, 9, 0, Math.PI * 2); c.fill();
+    c.fillStyle = '#5b9bff'; c.strokeStyle = '#fff'; c.lineWidth = 2;
     c.beginPath(); c.arc(px, py, 4.5, 0, Math.PI * 2); c.fill(); c.stroke();
 
     // 悬停读数

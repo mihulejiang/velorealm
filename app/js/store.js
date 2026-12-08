@@ -63,28 +63,163 @@ export async function exportBackup(settings) {
   return { schema: 'velorealm.backup/1', exportedAt: new Date().toISOString(), settings, rides, routes, workouts, plans };
 }
 
+const isPlainObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+const isNonEmptyStr = (v) => typeof v === 'string' && v.trim().length > 0;
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const WORKOUT_KINDS = new Set(['fixed', 'range', 'ramp', 'free']);
+const BASEMAP_IDS = new Set(['satellite', 'topo', 'dark']);
+const CAMERA_MODES = new Set(['chase', 'overhead', 'free']);
+
+function isValidRouteItem(r) {
+  if (!isPlainObj(r) || !isNonEmptyStr(r.id) || !isNonEmptyStr(r.name)) return false;
+  if (!isPlainObj(r.points) || !Array.isArray(r.points.fields) || !Array.isArray(r.points.data) || r.points.data.length < 2) return false;
+  const required = ['d', 'lat', 'lon', 'ele', 'grade'];
+  const idxs = required.map((k) => r.points.fields.indexOf(k));
+  if (idxs.some((i) => i < 0)) return false;
+  for (const row of r.points.data) {
+    if (!Array.isArray(row)) return false;
+    for (const i of idxs) if (!Number.isFinite(row[i])) return false;
+  }
+  if (!isPlainObj(r.summary) || !(r.summary.length_m > 0) || !Number.isFinite(r.summary.gain_m)) return false;
+  return true;
+}
+
+function isValidWorkoutItem(w) {
+  if (!isPlainObj(w) || !isNonEmptyStr(w.id) || !isNonEmptyStr(w.name)) return false;
+  if (!Array.isArray(w.steps) || !w.steps.length) return false;
+  return w.steps.every((s) => isPlainObj(s) && Number.isFinite(s.dur) && s.dur > 0 && WORKOUT_KINDS.has(s.kind)
+    && (s.kind === 'free' || (Number.isFinite(s.a) && Number.isFinite(s.b))));
+}
+
+function isValidPlanItem(p) {
+  return isPlainObj(p) && isNonEmptyStr(p.id) && typeof p.date === 'string' && ISO_DATE_RE.test(p.date) && isNonEmptyStr(p.workoutId);
+}
+
+function isValidRideWorkout(wk) {
+  if (!isPlainObj(wk) || typeof wk.name !== 'string') return false;
+  if (wk.scale != null && !Number.isFinite(wk.scale)) return false;
+  if (!Array.isArray(wk.steps)) return false;
+  return wk.steps.every((s) => {
+    if (!isPlainObj(s)) return false;
+    if (s.label != null && typeof s.label !== 'string') return false;
+    if (s.dur != null && (!Number.isFinite(s.dur) || s.dur < 0)) return false;
+    if (s.watts == null) return true;
+    return Array.isArray(s.watts) && s.watts.length === 2 && Number.isFinite(s.watts[0]) && Number.isFinite(s.watts[1]);
+  });
+}
+
+function isValidRideAthlete(a) {
+  if (!isPlainObj(a)) return false;
+  for (const k of ['riderKg', 'lthr', 'maxHr', 'restHr', 'wPrimeKj']) {
+    if (a[k] != null && !Number.isFinite(a[k])) return false;
+  }
+  return true;
+}
+
+function isValidRideItem(r) {
+  if (!isPlainObj(r) || !isNonEmptyStr(r.id) || !isNonEmptyStr(r.routeId) || !isNonEmptyStr(r.routeName)) return false;
+  if (typeof r.startWall !== 'string' || Number.isNaN(Date.parse(r.startWall))) return false;
+  if (!Number.isFinite(r.elapsed) || r.elapsed < 0 || !Number.isFinite(r.dist) || r.dist < 0) return false;
+  if (r.ftp != null && (!Number.isFinite(r.ftp) || r.ftp <= 0 || r.ftp > 2000)) return false;
+  if (r.workout != null && !isValidRideWorkout(r.workout)) return false;
+  if (r.athlete != null && !isValidRideAthlete(r.athlete)) return false;
+  if (!Array.isArray(r.samples)) return false;
+  return r.samples.every((s) => isPlainObj(s) && Number.isFinite(s.t) && Number.isFinite(s.d) && Number.isFinite(s.lat) && Number.isFinite(s.lon) && Number.isFinite(s.ele));
+}
+
+function sanitizeSettings(raw) {
+  if (!isPlainObj(raw)) return null;
+  const out = {};
+  const num = (k, lo, hi) => { if (Number.isFinite(raw[k])) out[k] = Math.max(lo, Math.min(hi, raw[k])); };
+  const optNum = (k, lo, hi) => {
+    if (raw[k] === null) out[k] = null;
+    else if (Number.isFinite(raw[k])) out[k] = Math.max(lo, Math.min(hi, raw[k]));
+  };
+  const bool = (k) => { if (typeof raw[k] === 'boolean') out[k] = raw[k]; };
+  num('difficulty', 0, 100);
+  num('descent', 0, 100);
+  num('riderKg', 30, 150);
+  num('bikeKg', 3, 30);
+  num('ftp', 50, 600);
+  bool('autoPause');
+  bool('ghost');
+  bool('powerSmooth');
+  bool('audio');
+  bool('terrain');
+  if (typeof raw.basemap === 'string' && BASEMAP_IDS.has(raw.basemap)) out.basemap = raw.basemap;
+  if (typeof raw.camera === 'string' && CAMERA_MODES.has(raw.camera)) out.camera = raw.camera;
+  if (typeof raw.workout === 'string') out.workout = raw.workout;
+  if (raw.routeId === null || isNonEmptyStr(raw.routeId)) out.routeId = raw.routeId;
+  if (isPlainObj(raw.laps)) {
+    const laps = {};
+    for (const [k, v] of Object.entries(raw.laps)) {
+      if (isNonEmptyStr(k) && Number.isFinite(v)) laps[k] = Math.max(1, Math.min(20, Math.round(v)));
+    }
+    out.laps = laps;
+  }
+  if (Array.isArray(raw.ftpHistory)) {
+    out.ftpHistory = raw.ftpHistory
+      .filter((h) => isPlainObj(h) && typeof h.date === 'string' && ISO_DATE_RE.test(h.date) && Number.isFinite(h.ftp) && h.ftp >= 50 && h.ftp <= 600)
+      .map((h) => ({ date: h.date, ftp: Math.round(h.ftp) }));
+  }
+  optNum('lthr', 100, 220);
+  optNum('maxHr', 120, 230);
+  optNum('restHr', 30, 100);
+  optNum('wPrimeKj', 5, 40);
+  return Object.keys(out).length ? out : null;
+}
+
+/** 校验并清洗整库备份（纯函数，便于预览与单元测试；过滤畸形条目，防止损坏启动流程） */
+export function validateBackup(data) {
+  if (!isPlainObj(data) || data.schema !== 'velorealm.backup/1') throw new Error('不是有效的 VeloRealm 备份文件');
+  const filterList = (key, check) => {
+    const val = data[key];
+    if (val == null) return { valid: [], skipped: 0 };
+    if (!Array.isArray(val)) throw new Error(`备份字段 ${key} 格式无效（应为数组）`);
+    const valid = [];
+    let skipped = 0;
+    for (const item of val) {
+      if (check(item)) valid.push(item);
+      else skipped++;
+    }
+    return { valid, skipped };
+  };
+  const rides = filterList('rides', isValidRideItem);
+  const routes = filterList('routes', isValidRouteItem);
+  const workouts = filterList('workouts', isValidWorkoutItem);
+  const plans = filterList('plans', isValidPlanItem);
+  if (data.settings != null && !isPlainObj(data.settings)) throw new Error('备份字段 settings 格式无效');
+  const settings = sanitizeSettings(data.settings);
+  return {
+    rides: rides.valid,
+    routes: routes.valid,
+    workouts: workouts.valid,
+    plans: plans.valid,
+    settings,
+    skipped: { rides: rides.skipped, routes: routes.skipped, workouts: workouts.skipped, plans: plans.skipped },
+  };
+}
+
 /** 合并导入整库备份（按 id 覆盖同项，不删原有其它记录） */
 export async function importBackup(data) {
-  if (data?.schema !== 'velorealm.backup/1') throw new Error('不是有效的 VeloRealm 备份文件');
-  const putMany = async (storeName, items) => {
-    const arr = Array.isArray(items) ? items : [];
+  const clean = validateBackup(data);
+  const putMany = async (storeName, arr) => {
     if (!arr.length) return 0;
     const d = await db();
     return new Promise((resolve, reject) => {
       const t = d.transaction(storeName, 'readwrite');
       const s = t.objectStore(storeName);
-      let n = 0;
-      for (const item of arr) if (item && item.id) { s.put(item); n++; }
-      t.oncomplete = () => resolve(n);
+      for (const item of arr) s.put(item);
+      t.oncomplete = () => resolve(arr.length);
       t.onerror = () => reject(t.error);
       t.onabort = () => reject(t.error);
     });
   };
   const [rides, routes, workouts, plans] = await Promise.all([
-    putMany('rides', data.rides),
-    putMany('routes', data.routes),
-    putMany('workouts', data.workouts),
-    putMany('plans', data.plans),
+    putMany('rides', clean.rides),
+    putMany('routes', clean.routes),
+    putMany('workouts', clean.workouts),
+    putMany('plans', clean.plans),
   ]);
-  return { rides, routes, workouts, plans, settings: data.settings && typeof data.settings === 'object' ? data.settings : null };
+  return { rides, routes, workouts, plans, skipped: clean.skipped, settings: clean.settings };
 }

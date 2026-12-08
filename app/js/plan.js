@@ -22,14 +22,34 @@ export const weekDays = (monday) => Array.from({ length: 7 }, (_, i) => addDays(
 export const rideDate = (rec) => isoDate(new Date(rec.startWall));
 
 const rideLoadCache = new Map();
+/** 清空 TSS 缓存（导入备份、保存或删除骑行记录后调用） */
+export function clearRideLoadCache() { rideLoadCache.clear(); }
+
 /** 骑行记录的 TSS（按记录里当时的 FTP；缓存） */
 export function rideLoad(rec, fallbackFtp) {
-  const key = `${rec.id}|${rec.ftp || fallbackFtp}`;
+  const key = `${rec.id}|${rec.ftp || fallbackFtp}|${rec.samples?.length ?? 0}`;
   if (!rideLoadCache.has(key)) {
     const st = rideStats(rec.samples || [], rec.ftp || fallbackFtp);
     rideLoadCache.set(key, { tss: st.tss, np: st.np, if: st.if, sec: st.seconds });
   }
   return rideLoadCache.get(key);
+}
+
+/**
+ * 判断一条带课表的骑行记录是否足以算作“完成该计划课表”：
+ * - 显式记录 workoutCompleted 时直接以此为准；
+ * - 历史旧记录若标记 partial，则实际时长至少达到计划时长的 80% 才算完成。
+ */
+export function isPlanRideCompleted(rec, plannedSec = null) {
+  if (!rec) return false;
+  if (rec.workoutCompleted === true) return true;
+  if (rec.workoutCompleted === false) return false;
+  if (rec.partial) {
+    if (!(plannedSec > 0)) return false;
+    const actualSec = Array.isArray(rec.samples) && rec.samples.length ? rec.samples.length : (rec.elapsed || 0);
+    return actualSec >= plannedSec * 0.8;
+  }
+  return true;
 }
 
 /**
@@ -47,7 +67,7 @@ export function planWeek({ monday, plans, rides, library, ftpHistory, ftp }) {
     const items = plans.filter((p) => p.date === date).sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.id.localeCompare(b.id)).map((plan) => {
       const workout = findWorkout(plan.workoutId, library);
       const est = workout ? estimateWorkout(workout, dayFtp) : null;
-      const ride = dayRides.find((r) => !used.has(r.id) && r.workout?.id === plan.workoutId) || null;
+      const ride = dayRides.find((r) => !used.has(r.id) && r.workout?.id === plan.workoutId && isPlanRideCompleted(r, est?.total)) || null;
       if (ride) used.add(ride.id);
       totals.plannedN++;
       if (est) { totals.plannedSec += est.total; totals.plannedTss += est.tss || 0; }
@@ -66,7 +86,16 @@ export function planWeek({ monday, plans, rides, library, ftpHistory, ftp }) {
 
 /** 某天待完成的第一个计划（用于出发前默认选中）；没有时返回 null */
 export function pendingPlanFor(date, plans, rides, library) {
-  const done = new Set(rides.filter((r) => rideDate(r) === date).map((r) => r.workout?.id).filter(Boolean));
+  const done = new Set(
+    rides
+      .filter((r) => {
+        if (rideDate(r) !== date || !r.workout?.id) return false;
+        const w = findWorkout(r.workout.id, library);
+        const plannedSec = w ? w.steps.reduce((a, s) => a + s.dur, 0) : null;
+        return isPlanRideCompleted(r, plannedSec);
+      })
+      .map((r) => r.workout.id),
+  );
   return plans.filter((p) => p.date === date).find((p) => findWorkout(p.workoutId, library) && !done.has(p.workoutId)) || null;
 }
 
