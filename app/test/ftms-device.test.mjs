@@ -2,8 +2,8 @@
 // 这不能替代真机测试：真机的时序、特性组合与固件差异只能在实际骑行台上验证。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { FtmsTrainer } from '../js/devices.js';
-import { UUID, encodeIndoorBikeData, hex } from '../js/ftms-codec.js';
+import { FtmsTrainer, HeartRateMonitor, clampTargetPower } from '../js/devices.js';
+import { UUID, encodeIndoorBikeData, parseIndoorBikeData, hex } from '../js/ftms-codec.js';
 
 const dvOf = (bytes) => new DataView(new Uint8Array(bytes).buffer);
 
@@ -136,4 +136,82 @@ test('意外断线后自动重连并重新握手；主动断开不重连', async
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(t.state, 'disconnected');
   assert.equal(device.connects, 3);
+});
+
+test('FTMS 防御：截断包不抛错、功率范围裁剪对齐、重连不重复监听', async () => {
+  // 截断的 Indoor Bike Data 包（flags 声明带踏频和功率，但只有 4 字节）
+  const truncated = parseIndoorBikeData(dvOf([0x44, 0x00, 0xb8, 0x0b]));
+  assert.equal(truncated.speedKmh, 30);
+  assert.equal(truncated.cadence, undefined);
+  assert.equal(truncated.power, undefined);
+  assert.deepEqual(parseIndoorBikeData(dvOf([0x00])), { flags: 0 });
+
+  // clampTargetPower 裁剪与步进对齐
+  assert.equal(clampTargetPower(30, { min: 50, max: 1200, step: 5 }), 50);
+  assert.equal(clampTargetPower(1500, { min: 50, max: 1200, step: 5 }), 1200);
+  assert.equal(clampTargetPower(153, { min: 50, max: 1200, step: 5 }), 155);
+
+  // FtmsTrainer 按 powerRange 裁剪下发，且不支持 powerTarget 时不发 0x05
+  const { writes, chars, device } = makeTrainer();
+  chars[UUID.SUPPORTED_POWER].value = dvOf([50, 0, 0x20, 0x03, 5, 0]); // min 50, max 800, step 5
+  const t = new FtmsTrainer();
+  await t.connect();
+  await t.setTargetPower(20); // 应裁剪为 50 (0x0032)
+  assert.equal(writes.at(-1), '05 32 00');
+  await t.setTargetPower(999); // 应裁剪为 800 (0x0320)
+  assert.equal(writes.at(-1), '05 20 03');
+
+  // 断线重连后只应收到 1 次 data 事件（无重复监听器）
+  const back = new Promise((r) => t.addEventListener('status', (e) => e.detail.state === 'connected' && r(), { once: false }));
+  device.gatt.disconnect();
+  await back;
+  let count = 0;
+  t.addEventListener('data', () => count++);
+  chars[UUID.INDOOR_BIKE_DATA].push(encodeIndoorBikeData({ speedKmh: 28, cadence: 85, power: 210 }));
+  assert.equal(count, 1);
+  t.disconnect();
+
+  // 不支持 powerTarget 时跳过 0x05
+  const noErg = makeTrainer({ features: [0, 0, 0, 0, 0x00, 0x20, 0, 0] });
+  const t2 = new FtmsTrainer();
+  await t2.connect();
+  assert.equal(await t2.setTargetPower(200), null);
+  assert.deepEqual(noErg.writes, ['00', '07']);
+  t2.disconnect();
+});
+
+test('心率带：数据解析、意外断线自动重连、主动断开不重连', async () => {
+  const hrChar = new MockChar(UUID.HR_MEASUREMENT);
+  const dev = new EventTarget();
+  dev.name = 'Polar H10';
+  dev.connects = 0;
+  dev.gatt = {
+    connected: false,
+    async connect() {
+      dev.connects++;
+      this.connected = true;
+      return { getPrimaryService: async (u) => { assert.equal(u, UUID.HR_SERVICE); return { getCharacteristic: async () => hrChar }; } };
+    },
+    disconnect() { this.connected = false; dev.dispatchEvent(new Event('gattserverdisconnected')); },
+  };
+  Object.defineProperty(globalThis.navigator, 'bluetooth', { configurable: true, value: { requestDevice: async () => dev } });
+
+  const hr = new HeartRateMonitor();
+  await hr.connect();
+  const hrs = [];
+  hr.addEventListener('data', (e) => hrs.push(e.detail.heartRate));
+  hrChar.push([0x00, 148]);
+  assert.deepEqual(hrs, [148]);
+
+  const back = new Promise((r) => hr.addEventListener('status', (e) => e.detail.state === 'connected' && r()));
+  dev.gatt.disconnect();
+  await back;
+  assert.equal(dev.connects, 2);
+  hrChar.push([0x00, 152]);
+  assert.deepEqual(hrs, [148, 152]);
+
+  hr.disconnect();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(hr.state, 'disconnected');
+  assert.equal(dev.connects, 2);
 });

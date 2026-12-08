@@ -21,6 +21,7 @@ export class Route {
     this.grade = data.map((r) => r[iG]);
     this.length = this.d[this.d.length - 1];
     this.segments = json.segments || [];
+    this.isLoop = isLoopRoute(json);
   }
 
   /** 距离 d 处的插值：{lat, lon, ele, grade, i} */
@@ -35,6 +36,25 @@ export class Route {
     const t = d[hi] > d[lo] ? (x - d[lo]) / (d[hi] - d[lo]) : 0;
     const lerp = (a) => a[lo] + (a[hi] - a[lo]) * t;
     return { lat: lerp(this.lat), lon: lerp(this.lon), ele: lerp(this.ele), grade: lerp(this.grade), i: lo };
+  }
+
+  /**
+   * 映射任意累计距离到路线位置（用于课表比路线长时的无缝续骑）：
+   * 环线按圈取模循环；单向线在终点折返（三角波），坡度随方向取反，避免地图瞬移。
+   */
+  atTrack(dist) {
+    const L = this.length;
+    if (!(L > 0) || dist <= L) return { ...this.at(dist), routeDist: Math.max(0, Math.min(L, dist)), dir: 1 };
+    if (this.isLoop) {
+      const m = dist % L;
+      return { ...this.at(m), routeDist: m, dir: 1 };
+    }
+    const leg = Math.floor(dist / L);
+    const rem = dist - leg * L;
+    const dir = leg % 2 === 0 ? 1 : -1;
+    const routeDist = dir === 1 ? rem : L - rem;
+    const p = this.at(routeDist);
+    return { ...p, grade: dir === 1 ? p.grade : -p.grade, routeDist, dir };
   }
 }
 
@@ -101,6 +121,41 @@ export function powerZone(watts, ftp) {
   return POWER_ZONES.find((z) => r <= z.max);
 }
 
+/**
+ * 功率滑动平滑器（码表常用 3 秒平均）：消除个位数剧烈跳动，同时不影响底层物理与 1 Hz 记录。
+ * 停踩归零超过 1.5 s 直接显示 0，避免数字拖尾。
+ */
+export class PowerSmoother {
+  constructor(windowMs = 3000) {
+    this.windowMs = windowMs;
+    this.buf = []; // { t, w }
+  }
+  reset() { this.buf = []; }
+  push(watts, nowMs) {
+    const w = Math.max(0, Number(watts) || 0);
+    this.buf.push({ t: nowMs, w });
+    this.prune(nowMs);
+  }
+  prune(nowMs) {
+    const cutoff = nowMs - Math.max(100, this.windowMs);
+    while (this.buf.length > 1 && this.buf[0].t < cutoff) this.buf.shift();
+  }
+  value(nowMs) {
+    this.prune(nowMs);
+    if (!this.buf.length) return 0;
+    if (this.windowMs <= 0) return this.buf.at(-1).w;
+    // 最近 1.5 s 内全是 0 时快速归零
+    const zeroCut = nowMs - 1500;
+    const recent = this.buf.filter((x) => x.t >= zeroCut);
+    if (recent.length && recent.every((x) => x.w === 0) && this.buf.at(-1).w === 0) return 0;
+    let sum = 0;
+    for (const x of this.buf) sum += x.w;
+    return sum / this.buf.length;
+  }
+}
+
+const escapeXml = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c]);
+
 export class Ride {
   constructor(route, rider = {}) {
     this.route = route;
@@ -111,6 +166,8 @@ export class Ride {
     this.elapsed = 0;
     this.started = false;
     this.finished = false;
+    this.routeCompleted = false; // 是否已至少骑完一次路线
+    this.continueAfterEnd = false; // 课表未结束时，到达路线终点不强制完赛而是无缝续骑
     this.startWall = null;
     this.samples = [];
     this.nextSampleAt = 0;
@@ -124,7 +181,7 @@ export class Ride {
 
   setInput(partial) { Object.assign(this.input, partial); }
 
-  get position() { return this.route.at(this.dist); }
+  get position() { return this.route.atTrack(this.dist); }
 
   /** 推进 dt 秒 */
   update(dt) {
@@ -140,10 +197,11 @@ export class Ride {
     }
     this.autoPaused = false;
     this.elapsed += dt;
-    const pos = this.route.at(this.dist);
+    const pos = this.route.atTrack(this.dist);
     this.speed = step(this.speed, power, pos.grade, pos.ele, dt, this.rider);
     const prev = this.dist;
-    this.dist = Math.min(this.route.length, this.dist + this.speed * dt);
+    const nextDist = this.dist + this.speed * dt;
+    this.dist = this.continueAfterEnd ? nextDist : Math.min(this.route.length, nextDist);
     if (this.speed > 0.3 || power > 0) this.moving += dt;
     this.energyJ += Math.max(0, power) * dt;
 
@@ -159,9 +217,20 @@ export class Ride {
       this.nextSampleAt += 1;
     }
     if (this.dist >= this.route.length) {
-      this.finished = true;
-      this.record();
+      this.routeCompleted = true;
+      if (!this.continueAfterEnd) {
+        this.finished = true;
+        this.record(true);
+      }
     }
+  }
+
+  /** 主动提前结束骑行（中途保存），确保末尾有最新记录点 */
+  finishNow() {
+    if (!this.started || this.finished) return false;
+    this.finished = true;
+    this.record(true);
+    return true;
   }
 
   crossTime(prev, mark, dt) {
@@ -169,10 +238,10 @@ export class Ride {
     return this.elapsed - dt + dt * frac;
   }
 
-  record() {
-    const p = this.route.at(this.dist);
+  record(replaceSameSec = false) {
+    const p = this.route.atTrack(this.dist);
     const tg = this.target;
-    this.samples.push({
+    const item = {
       t: Math.round(this.elapsed),
       d: this.dist, lat: p.lat, lon: p.lon, ele: p.ele,
       power: Math.round(this.input.power || 0),
@@ -180,7 +249,12 @@ export class Ride {
       hr: this.input.heartRate ?? null,
       speed: this.speed,
       ...(tg ? { st: tg.st, tw: tg.tw } : {}),
-    });
+    };
+    if (replaceSameSec && this.samples.length && this.samples.at(-1).t === item.t) {
+      this.samples[this.samples.length - 1] = item;
+    } else {
+      this.samples.push(item);
+    }
   }
 
   segmentResult(id) {
@@ -196,7 +270,8 @@ export class Ride {
     return {
       v: 1, routeId: this.route.id, savedAt: Date.now(),
       rider: this.rider, dist: this.dist, speed: this.speed, moving: this.moving, elapsed: this.elapsed,
-      started: this.started, finished: this.finished, startWall: this.startWall?.toISOString() ?? null,
+      started: this.started, finished: this.finished, routeCompleted: this.routeCompleted,
+      startWall: this.startWall?.toISOString() ?? null,
       samples: this.samples, nextSampleAt: this.nextSampleAt, segmentTimes: this.segmentTimes, energyJ: this.energyJ,
     };
   }
@@ -205,6 +280,7 @@ export class Ride {
     if (snap?.v !== 1 || snap.routeId !== route.id) throw new Error('快照与路线不匹配');
     const ride = new Ride(route, snap.rider);
     for (const k of ['dist', 'speed', 'moving', 'elapsed', 'started', 'finished', 'samples', 'nextSampleAt', 'segmentTimes', 'energyJ']) ride[k] = snap[k];
+    ride.routeCompleted = !!snap.routeCompleted || ride.dist >= route.length;
     ride.startWall = snap.startWall ? new Date(snap.startWall) : null;
     return ride;
   }
@@ -231,7 +307,7 @@ export class Ride {
 <Track>
 ${pts}
 </Track></Lap>
-<Notes>VeloRealm 虚拟骑行：${this.route.name}</Notes>
+<Notes>VeloRealm 虚拟骑行：${escapeXml(this.route.name)}</Notes>
 </Activity></Activities></TrainingCenterDatabase>`;
   }
 }

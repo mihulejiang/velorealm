@@ -6,9 +6,9 @@ const { pathToFileURL } = require('node:url')
 const { SCHEME, ORIGIN, START_URL, resolveAppFile } = require('./static')
 
 const isMac = process.platform === 'darwin'
-// Permissions the web app needs: the screen wake lock during a ride. Everything else is denied. Web Bluetooth does
-// not go through this handler; its device choice is the select-bluetooth-device chooser below.
-const ALLOWED_PERMISSIONS = new Set(['screen-wake-lock'])
+// Permissions the web app needs: screen wake lock during a ride and clipboard write for AI/workout copy.
+// Everything else is denied. Web Bluetooth uses select-bluetooth-device below.
+const ALLOWED_PERMISSIONS = new Set(['screen-wake-lock', 'clipboard-sanitized-write'])
 
 // app:// must be a standard, secure scheme: Web Bluetooth and the wake lock need a secure context, and ES modules,
 // fetch() and IndexedDB need a real origin.
@@ -28,7 +28,10 @@ function serveApp() {
     const file = resolveAppFile(root, request.url)
     if (!file) return new Response('Not found', { status: 404 })
     try {
-      return await net.fetch(pathToFileURL(file).toString())
+      const resp = await net.fetch(pathToFileURL(file).toString())
+      const headers = new Headers(resp.headers)
+      headers.set('Cache-Control', 'no-store')
+      return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers })
     } catch {
       return new Response('Not found', { status: 404 })
     }

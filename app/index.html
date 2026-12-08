@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#111311">
 <title>VeloRealm · 虚拟骑行</title>
 <link rel="stylesheet" href="vendor/maplibre/maplibre-gl.css">
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="style.css?v=2">
 </head>
 <body>
 <!-- 液态玻璃折射滤镜（对标 VeloTrace LiquidGlassDefs；仅 Chromium 生效） -->
@@ -29,9 +29,9 @@
     <span data-icon="chevron-down" class="chev"></span>
   </label>
   <span class="divider"></span>
-  <button class="pill device" id="btnTrainer" title="连接蓝牙 FTMS 骑行台"><span class="status-dot"></span><span data-icon="bluetooth"></span><span class="lbl">骑行台</span></button>
-  <button class="pill device" id="btnHr" title="连接蓝牙心率带"><span class="status-dot"></span><span data-icon="heart"></span><span class="lbl">心率带</span></button>
-  <button class="pill device" id="btnSim" title="没有骑行台时用键盘模拟"><span class="status-dot"></span><span data-icon="keyboard"></span><span class="lbl">键盘模拟</span></button>
+  <button class="pill device" id="btnTrainer" title="连接蓝牙 FTMS 骑行台"><span class="status-dot"></span><span class="dev-ic" data-icon="bluetooth"></span><span class="lbl">骑行台</span></button>
+  <button class="pill device" id="btnHr" title="连接蓝牙心率带"><span class="status-dot"></span><span class="dev-ic" data-icon="heart"></span><span class="lbl">心率带</span></button>
+  <button class="pill device" id="btnSim" title="没有骑行台时用键盘模拟"><span class="status-dot"></span><span class="dev-ic" data-icon="keyboard"></span><span class="lbl">键盘模拟</span></button>
 </header>
 
 <!-- 顶部右：地图与设置 -->
@@ -71,16 +71,25 @@
         <label class="row"><span>车重</span><span class="num-input"><input id="bikeKg" type="number" min="3" max="30" step="0.5" value="8"><em>kg</em></span></label>
         <label class="row" id="lapsRow" title="只对环线路线生效"><span>圈数（环线）</span><span class="num-input"><input id="laps" type="number" min="1" max="20" value="1"><em>圈</em></span></label>
         <label class="row"><span>FTP</span><span class="num-input"><input id="ftp" type="number" min="50" max="600" value="200"><em>W</em></span></label>
+        <label class="row" title="3 秒滑动平均可消除功率个位剧烈跳动；底层物理与导出文件仍记录真实瞬时功率"><span>功率 3 秒平滑</span><input id="powerSmooth" type="checkbox" checked></label>
+        <label class="row" title="训练课表换段前 3-2-1 倒计时与换步提示音"><span>换段提示音</span><input id="audioOn" type="checkbox" checked></label>
         <label class="row"><span>自动暂停（停踩且停下时停表）</span><input id="autoPause" type="checkbox" checked></label>
         <label class="row"><span>幽灵骑手（个人最好）</span><input id="ghostOn" type="checkbox" checked></label>
       </div>
       <button class="menu-item" id="btnImport" title="GPX 自带高程时直接使用，否则取地形数据；在本机浏览器里处理，不上传"><span data-icon="upload"></span>导入 GPX 路线…</button>
       <button class="menu-item" id="btnDelRoute" hidden><span data-icon="trash"></span>删除这条导入路线</button>
       <input type="file" id="gpxFile" accept=".gpx,application/gpx+xml" hidden>
+      <input type="file" id="backupFile" accept=".json,application/json" hidden>
       <button class="menu-item" id="btnLog"><span data-icon="terminal"></span>设备日志</button>
     </div>
   </div>
 </nav>
+
+<!-- 顶部轻量状态：加载动画 / 待出发提示 -->
+<div class="status-stack">
+  <div class="loading-badge glass show" id="loadingBadge"><span class="spin" data-icon="loader-2" data-size="14"></span><span id="loadingText">正在加载路线与 3D 地形…</span></div>
+  <div class="ready-banner glass" id="readyBanner"><span class="status-dot"></span><span id="readyText"></span><button class="mini txt" id="btnReadyGuide">查看说明</button></div>
+</div>
 
 <!-- 计时段 -->
 <div class="segment-pill glass glass-liquid" id="segPill">
@@ -90,19 +99,24 @@
 
 <!-- 左：输出指标 -->
 <section class="card metrics glass" id="metrics">
-  <div class="eyebrow">功率</div>
+  <div class="card-head">
+    <span class="eyebrow">功率</span>
+    <button class="mode-chip" id="btnPowerSmooth" title="点击切换 3 秒平均 / 实时功率（FIT 与分析始终按原始瞬时值计算）">3s 均值</button>
+  </div>
   <div class="hero"><span id="mPower">0</span><span class="unit">W</span><span class="zone" id="mZone" title="功率区间（按 FTP）"></span></div>
   <div class="sub"><span id="mWkg">0.0</span><span class="unit">W/kg</span><span class="sep">·</span><span class="unit">均</span><span id="mAvgP">0</span><span class="unit">W</span></div>
   <div class="workout" id="wkBox">
     <div class="wk-head"><span class="eyebrow"><span data-icon="dumbbell" data-size="12"></span><span id="wkName"></span></span><span class="eyebrow" id="wkLeft"></span></div>
     <div class="wk-main"><span class="wk-target"><b id="wkTarget">--</b><em id="wkTargetLbl">W 目标</em></span><span class="wk-step" id="wkStep"></span></div>
+    <div class="wk-sub"><span id="wkStepAvg"></span><span class="wk-cad" id="wkCad"></span></div>
     <div class="wk-strip" id="wkStrip"></div>
     <div class="wk-next" id="wkNext"></div>
     <div class="wk-ctrl" id="wkCtrl">
-      <button class="mini" data-wk="down" title="强度 −5%（[ 键）"><span data-icon="minus" data-size="12"></span></button>
+      <button class="mini" data-wk="down" title="强度 −5%（键盘 [ 微调 −1%，Shift+[ 调 −5%）"><span data-icon="minus" data-size="12"></span></button>
       <b id="wkScale" title="训练强度（按课表目标的百分比）">100%</b>
-      <button class="mini" data-wk="up" title="强度 +5%（] 键）"><span data-icon="plus" data-size="12"></span></button>
+      <button class="mini" data-wk="up" title="强度 +5%（键盘 ] 微调 +1%，Shift+] 调 +5%）"><span data-icon="plus" data-size="12"></span></button>
       <span class="wk-gap"></span>
+      <button class="mini" data-wk="audio" id="wkAudio" title="换段倒计时提示音"><span data-icon="volume-2" data-size="12"></span></button>
       <button class="mini txt" data-wk="mode" id="wkMode" title="ERG：骑行台锁定目标功率；坡度：按路线坡度给阻力，目标由你自己控制">ERG</button>
       <button class="mini txt" data-wk="extend" title="当前步骤延长 1 分钟">+1′</button>
       <button class="mini" data-wk="skip" title="跳过当前步骤"><span data-icon="skip-forward" data-size="12"></span></button>
@@ -118,15 +132,19 @@
 
 <!-- 右：坡度 -->
 <section class="card grade glass" id="gradeCard">
-  <div class="eyebrow">坡度</div>
+  <div class="card-head">
+    <span class="eyebrow">坡度</span>
+    <span class="erg-badge" id="ergBadge" title="当前由 ERG 锁定目标功率，路线坡度只影响虚拟车速">ERG 控功中</span>
+  </div>
   <div class="hero"><span id="gNow">0.0</span><span class="unit">%</span></div>
-  <div class="sub">骑行台 <b id="gSent">--</b><span class="unit">%</span><span class="sep">·</span>难度 <b id="gDiff">50</b><span class="unit">%</span></div>
+  <div class="sub" id="gradeSubSim">骑行台 <b id="gSent">--</b><span class="unit">%</span><span class="sep">·</span>难度 <b id="gDiff">50</b><span class="unit">%</span></div>
+  <div class="sub erg-note" id="gradeSubErg" hidden>骑行台锁目标功率 · 坡度仅影响车速</div>
   <div class="ahead">
     <div class="ahead-head"><span class="eyebrow">前方 1 km</span><span class="eyebrow" id="aheadAvg"></span></div>
     <div class="bars" id="aheadBars"></div>
   </div>
   <div class="remain">
-    <div><span class="eyebrow">剩余</span><span><b id="rKm">0.00</b><em>km</em></span></div>
+    <div><span class="eyebrow" id="rKmLbl">剩余</span><span><b id="rKm">0.00</b><em>km</em></span></div>
     <div><span class="eyebrow">剩余爬升</span><span><b id="rUp">0</b><em>m</em></span></div>
     <div class="ghost-row" id="ghostRow" title="与个人最好同一位置的用时差"><span class="eyebrow"><span data-icon="ghost" data-size="12"></span>对比最好</span><span><b id="ghostGap">--</b></span></div>
   </div>
@@ -135,9 +153,10 @@
 <!-- 底部：剖面与控制 -->
 <footer class="dock glass">
   <div class="controls">
-    <button class="round primary" id="btnPause" title="暂停 / 继续（空格）"><span data-icon="pause"></span></button>
-    <button class="round" id="btnReset" title="重新开始"><span data-icon="rotate-ccw"></span></button>
-    <button class="round" id="btnExport" title="导出 FIT（Strava / Garmin / 骑迹）；完成后也可导出 TCX"><span data-icon="download"></span></button>
+    <button class="round primary" id="btnPause" title="开始骑行（连接骑行台后踩踏即自动出发）"><span data-icon="play"></span></button>
+    <button class="round finish" id="btnFinish" title="结束并保存本次骑行" disabled><span data-icon="square"></span></button>
+    <button class="round" id="btnReset" title="重新开始（丢弃当前进度）" disabled><span data-icon="rotate-ccw"></span></button>
+    <button class="round" id="btnExport" title="导出 FIT（Strava / Garmin / VeloTrace）；完成后也可导出 TCX" disabled><span data-icon="download"></span></button>
   </div>
   <div class="profile-wrap">
     <canvas id="profile"></canvas>
@@ -183,6 +202,6 @@
 </aside>
 
 <div class="toasts" id="toasts"></div>
-<script type="module" src="js/main.js"></script>
+<script type="module" src="js/main.js?v=2"></script>
 </body>
 </html>

@@ -102,9 +102,9 @@ export class Profile {
       c.beginPath(); c.arc(gx, gy, 4, 0, Math.PI * 2); c.fill(); c.stroke();
     }
 
-    // 骑手
-    const p = r.at(this.dist);
-    const px = X(this.dist), py = Y(p.ele);
+    // 骑手（超路线长度续骑时映射到折返/绕圈位置，避免跑出画布）
+    const p = r.atTrack(this.dist);
+    const px = X(p.routeDist), py = Y(p.ele);
     c.strokeStyle = 'rgba(93,202,165,.5)'; c.lineWidth = 1;
     c.beginPath(); c.moveTo(px, py); c.lineTo(px, base); c.stroke();
     c.fillStyle = 'rgba(93,202,165,.25)'; c.beginPath(); c.arc(px, py, 9, 0, Math.PI * 2); c.fill();

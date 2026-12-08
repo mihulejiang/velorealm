@@ -93,23 +93,25 @@ export function parsePowerRange(dv) {
  * 返回值中仅包含本包携带的字段。
  */
 export function parseIndoorBikeData(dv) {
+  if (!dv || dv.byteLength < 2) return { flags: 0 };
   const flags = dv.getUint16(0, true);
   let o = 2;
+  const len = dv.byteLength;
   const out = { flags };
   const has = (bit) => (flags & (1 << bit)) !== 0;
-  if (!has(0)) { out.speedKmh = dv.getUint16(o, true) / 100; o += 2; }
-  if (has(1)) { out.avgSpeedKmh = dv.getUint16(o, true) / 100; o += 2; }
-  if (has(2)) { out.cadence = dv.getUint16(o, true) / 2; o += 2; }
-  if (has(3)) { out.avgCadence = dv.getUint16(o, true) / 2; o += 2; }
-  if (has(4)) { out.totalDistanceM = dv.getUint16(o, true) | (dv.getUint8(o + 2) << 16); o += 3; }
-  if (has(5)) { out.resistance = dv.getInt16(o, true); o += 2; }
-  if (has(6)) { out.power = dv.getInt16(o, true); o += 2; }
-  if (has(7)) { out.avgPower = dv.getInt16(o, true); o += 2; }
-  if (has(8)) { out.energyKcal = dv.getUint16(o, true); o += 5; }
-  if (has(9)) { out.heartRate = dv.getUint8(o); o += 1; }
-  if (has(10)) { o += 1; }
-  if (has(11)) { out.elapsedS = dv.getUint16(o, true); o += 2; }
-  if (has(12)) { out.remainingS = dv.getUint16(o, true); o += 2; }
+  if (!has(0) && o + 2 <= len) { out.speedKmh = dv.getUint16(o, true) / 100; o += 2; }
+  if (has(1) && o + 2 <= len) { out.avgSpeedKmh = dv.getUint16(o, true) / 100; o += 2; }
+  if (has(2) && o + 2 <= len) { out.cadence = dv.getUint16(o, true) / 2; o += 2; }
+  if (has(3) && o + 2 <= len) { out.avgCadence = dv.getUint16(o, true) / 2; o += 2; }
+  if (has(4) && o + 3 <= len) { out.totalDistanceM = dv.getUint16(o, true) | (dv.getUint8(o + 2) << 16); o += 3; }
+  if (has(5) && o + 2 <= len) { out.resistance = dv.getInt16(o, true); o += 2; }
+  if (has(6) && o + 2 <= len) { out.power = dv.getInt16(o, true); o += 2; }
+  if (has(7) && o + 2 <= len) { out.avgPower = dv.getInt16(o, true); o += 2; }
+  if (has(8) && o + 5 <= len) { out.energyKcal = dv.getUint16(o, true); o += 5; }
+  if (has(9) && o + 1 <= len) { out.heartRate = dv.getUint8(o); o += 1; }
+  if (has(10) && o + 1 <= len) { o += 1; }
+  if (has(11) && o + 2 <= len) { out.elapsedS = dv.getUint16(o, true); o += 2; }
+  if (has(12) && o + 2 <= len) { out.remainingS = dv.getUint16(o, true); o += 2; }
   return out;
 }
 

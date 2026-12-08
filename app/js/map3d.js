@@ -91,7 +91,12 @@ export class RideMap extends EventTarget {
       this.userZooming = false;
       if (this.mode !== 'free') this.zoomPref[this.mode] = this.map.getZoom();
     });
-    this.map.on('style.load', () => this.addRouteLayers());
+    this.map.on('style.load', () => {
+      this.addRouteLayers();
+      this.dispatchEvent(new CustomEvent('loading', { detail: { loading: false } }));
+    });
+    this.map.on('load', () => this.dispatchEvent(new CustomEvent('loading', { detail: { loading: false } })));
+    this.map.on('idle', () => this.dispatchEvent(new CustomEvent('loading', { detail: { loading: false } })));
 
     const el = document.createElement('div');
     el.className = 'rider-marker';
@@ -124,6 +129,9 @@ export class RideMap extends EventTarget {
 
   setBasemap(id) {
     this.opts.basemap = id;
+    this.dispatchEvent(new CustomEvent('loading', { detail: { loading: true, text: `正在加载${BASEMAPS[id]?.label || ''}底图…` } }));
+    clearTimeout(this._loadFallback);
+    this._loadFallback = setTimeout(() => this.dispatchEvent(new CustomEvent('loading', { detail: { loading: false } })), 4000);
     this.map.setStyle(buildStyle(id, this.opts.terrain, this.opts.exaggeration));
   }
 
@@ -202,10 +210,12 @@ export class RideMap extends EventTarget {
   frame(dist, dt) {
     const r = this.route;
     if (!r) return;
-    const p = r.at(dist);
+    const p = r.atTrack(dist);
+    const rd = p.routeDist;
+    const dir = p.dir;
     this.marker.setLngLat([p.lon, p.lat]);
 
-    const frac = dist / r.length;
+    const frac = Math.min(1, dist / r.length);
     if (Math.abs(frac - this.progressPainted) > 0.0004 && this.map.getLayer('route-done')) {
       const g = this.doneGradient(frac);
       this.map.setPaintProperty('route-done', 'line-gradient', g);
@@ -216,15 +226,16 @@ export class RideMap extends EventTarget {
     if (this.mode === 'free' || this.userZooming) return;
     const cfg = CAMERA_MODES[this.mode];
     const zoomTarget = this.zoomPref[this.mode] ?? cfg.zoom;
-    // 镜头中心：前后 30 m 平均，抹掉急弯的抖动；朝向：看向前方 120 m（俯视模式朝北）
-    const a = r.at(dist - 30), b = r.at(dist + 30), ahead = r.at(dist + 120);
+    // 镜头中心：前后 30 m 平均，抹掉急弯的抖动；朝向：看向前方 120 m（折返时朝反方向；俯视模式朝北）
+    const a = r.at(rd - 30 * dir), b = r.at(rd + 30 * dir), ahead = r.at(rd + 120 * dir);
     const target = [(a.lon + b.lon + p.lon) / 3, (a.lat + b.lat + p.lat) / 3];
     const k = 1 - Math.exp(-dt / 0.35);
     if (!this.camCenter) this.camCenter = target;
     else this.camCenter = [this.camCenter[0] + (target[0] - this.camCenter[0]) * k, this.camCenter[1] + (target[1] - this.camCenter[1]) * k];
     let brg = 0;
     if (this.mode === 'chase') {
-      const want = bearing(p.lon, p.lat, ahead.lon, ahead.lat);
+      const moved = Math.hypot(ahead.lon - p.lon, ahead.lat - p.lat) > 1e-5;
+      const want = moved ? bearing(p.lon, p.lat, ahead.lon, ahead.lat) : (this.camBearing ?? 0);
       const kb = 1 - Math.exp(-dt / 0.9);
       this.camBearing = this.camBearing == null ? want : (this.camBearing + angleDelta(this.camBearing, want) * kb + 360) % 360;
       brg = this.camBearing;

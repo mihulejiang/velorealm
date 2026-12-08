@@ -56,3 +56,35 @@ export const putPlan = (p) => tx('plans', 'readwrite', (s) => s.put(p));
 export const listPlans = () => tx('plans', 'readonly', (s) => s.getAll());
 export const plansBetween = (from, to) => tx('plans', 'readonly', (s) => s.index('date').getAll(IDBKeyRange.bound(from, to)));
 export const deletePlan = (id) => tx('plans', 'readwrite', (s) => s.delete(id));
+
+/** 导出整库备份（历史骑行、导入路线、用户课表、训练计划与设置），用于换端或重装恢复 */
+export async function exportBackup(settings) {
+  const [rides, routes, workouts, plans] = await Promise.all([listHistory(), listRoutes(), listWorkouts(), listPlans()]);
+  return { schema: 'velorealm.backup/1', exportedAt: new Date().toISOString(), settings, rides, routes, workouts, plans };
+}
+
+/** 合并导入整库备份（按 id 覆盖同项，不删原有其它记录） */
+export async function importBackup(data) {
+  if (data?.schema !== 'velorealm.backup/1') throw new Error('不是有效的 VeloRealm 备份文件');
+  const putMany = async (storeName, items) => {
+    const arr = Array.isArray(items) ? items : [];
+    if (!arr.length) return 0;
+    const d = await db();
+    return new Promise((resolve, reject) => {
+      const t = d.transaction(storeName, 'readwrite');
+      const s = t.objectStore(storeName);
+      let n = 0;
+      for (const item of arr) if (item && item.id) { s.put(item); n++; }
+      t.oncomplete = () => resolve(n);
+      t.onerror = () => reject(t.error);
+      t.onabort = () => reject(t.error);
+    });
+  };
+  const [rides, routes, workouts, plans] = await Promise.all([
+    putMany('rides', data.rides),
+    putMany('routes', data.routes),
+    putMany('workouts', data.workouts),
+    putMany('plans', data.plans),
+  ]);
+  return { rides, routes, workouts, plans, settings: data.settings && typeof data.settings === 'object' ? data.settings : null };
+}

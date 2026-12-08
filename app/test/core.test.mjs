@@ -402,3 +402,53 @@ test('骑行统计：NP/IF/TSS、最佳功率、区间分布、心率踏频', as
   s = rideStats([], 200);
   assert.equal(s.np, null); assert.equal(s.maxPower, 0);
 });
+
+test('功率平滑、长课表续骑折返/绕圈、提前结束与 TCX 转义', async () => {
+  const { Route, Ride, PowerSmoother } = await import('../js/ride.js');
+  // 3 秒平滑器：平抑个位跳动，停踩 1.5 s 快速归零，窗口 0 实时输出
+  const sm = new PowerSmoother(3000);
+  sm.push(180, 0);
+  sm.push(210, 1000);
+  sm.push(195, 2000);
+  assert.equal(Math.round(sm.value(2000)), 195);
+  sm.push(0, 3000);
+  sm.push(0, 4600);
+  assert.equal(sm.value(4600), 0);
+  sm.windowMs = 0;
+  sm.push(233, 5000);
+  assert.equal(sm.value(5000), 233);
+
+  // 单向爬坡路线：atTrack 越过终点时三角波折返，坡度取反
+  const climbJson = {
+    id: 'test-climb', name: 'A & B <爬坡>', type: 'climb',
+    segments: [{ id: 's1', name: '全程', timed: true, start_m: 0, end_m: 500 }],
+    points: {
+      fields: ['d', 'lat', 'lon', 'ele', 'grade'],
+      data: [[0, 40, 116, 100, 5], [250, 40.002, 116, 112.5, 5], [500, 40.004, 116, 125, 5]],
+    },
+  };
+  const route = new Route(climbJson);
+  const back = route.atTrack(600); // 越过 500 m 后折返 100 m → 位于 400 m，坡度 -5%
+  assert.equal(back.dir, -1);
+  assert.ok(Math.abs(back.routeDist - 400) < 1e-6);
+  assert.ok(Math.abs(back.grade - (-5)) < 1e-6);
+
+  // continueAfterEnd=true 时：越过终点不结束，距离继续单调递增，finishNow 可随时保存
+  const ride = new Ride(route);
+  ride.continueAfterEnd = true;
+  ride.setInput({ power: 300, cadence: 90, heartRate: 150 });
+  for (let i = 0; i < 1500; i++) ride.update(0.1); // 150 s，肯定超过 500 m
+  assert.equal(ride.routeCompleted, true);
+  assert.equal(ride.finished, false);
+  assert.ok(ride.dist > 500);
+  assert.equal(ride.finishNow(), true);
+  assert.equal(ride.finished, true);
+  // 末尾不会出现同时间戳重复记录点
+  const n = ride.samples.length;
+  assert.ok(n > 10 && ride.samples[n - 1].t >= ride.samples[n - 2].t);
+  if (ride.samples[n - 1].t === ride.samples[n - 2].t) assert.fail('出现同时间戳重复样本');
+  // TCX 转义路线名中的特殊 XML 字符
+  const tcx = ride.toTcx();
+  assert.ok(tcx.includes('A &amp; B &lt;爬坡&gt;'));
+  assert.ok(!tcx.includes('<爬坡>'));
+});

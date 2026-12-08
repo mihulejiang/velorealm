@@ -31,7 +31,11 @@ export function initTraining(ctx) {
     panel.classList.add('open');
     render();
   }
-  function close() { panel.classList.remove('open'); }
+  function close() {
+    if (!panel.classList.contains('open')) return;
+    panel.classList.remove('open');
+    ctx.onPanelClosed?.();
+  }
   const isOpen = () => panel.classList.contains('open');
   function refresh() { if (isOpen()) render(); }
 
@@ -177,7 +181,7 @@ export function initTraining(ctx) {
     }
     if (l === 'copy' && row) {
       const w = findWorkout(row.dataset.id, state.library);
-      try { await navigator.clipboard.writeText(`${w.name}\n\n${w.text || workoutToText(w.steps)}`); ctx.toast('课表文本已复制'); } catch (err) { ctx.toast(`复制失败：${err.message}`, 'err'); }
+      await ctx.copyText(`${w.name}\n\n${w.text || workoutToText(w.steps)}`, `${w.name.replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}.txt`, '课表文本已复制');
       return;
     }
     if (l === 'del' && row) {
@@ -194,6 +198,8 @@ export function initTraining(ctx) {
     if (l === 'save') { await saveEditor(); return; }
     // 运动员
     if (btn.dataset.a === 'ai') { ctx.copyAi(null); return; }
+    if (btn.dataset.a === 'backup-export') { await ctx.exportDataBackup(); return; }
+    if (btn.dataset.a === 'backup-import') { ctx.importDataBackup(); return; }
     if (btn.dataset.a === 'hist-add') {
       const date = $('fhDate').value, v = Number($('fhFtp').value);
       if (!date || !(v >= 50 && v <= 600)) { ctx.toast('请填写日期和 50–600 W 的 FTP', 'warn'); return; }
@@ -335,7 +341,14 @@ export function initTraining(ctx) {
       </div>
       <div class="ath-block wide"><div class="eyebrow">AI 分析</div>
         <p class="hint">把运动员档案、最近 10 次骑行和未来 7 天计划整理成 Markdown，粘贴给你自己的 AI 助手。单次骑行的详细分析在完成页或骑行记录里“复制给 AI”。</p>
-        <button class="btn sm" data-a="ai"><span data-icon="copy" data-size="14"></span>复制近期训练摘要</button>
+        <div class="ath-actions"><button class="btn sm" data-a="ai"><span data-icon="copy" data-size="14"></span>复制近期训练摘要</button></div>
+      </div>
+      <div class="ath-block wide"><div class="eyebrow">本机数据备份与迁移</div>
+        <p class="hint">导出本机保存的全部设置、FTP 历史、课表库、训练计划、骑行记录和导入路线（JSON），用于备份或在网页版与桌面版之间迁移。</p>
+        <div class="ath-actions">
+          <button class="btn sm" data-a="backup-export"><span data-icon="download" data-size="14"></span>导出全部备份</button>
+          <button class="btn sm" data-a="backup-import"><span data-icon="upload" data-size="14"></span>导入备份恢复</button>
+        </div>
       </div>
     </div>`;
   }
