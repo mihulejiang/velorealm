@@ -214,4 +214,88 @@ test('心率带：数据解析、意外断线自动重连、主动断开不重�
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(hr.state, 'disconnected');
   assert.equal(dev.connects, 2);
+
+  // 主动断开后再次触发 gattserverdisconnected 不得复活重连（无僵尸监听器）
+  dev.dispatchEvent(new Event('gattserverdisconnected'));
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(hr.state, 'disconnected');
+  assert.equal(dev.connects, 2);
+});
+
+test('P1 FtmsTrainer：无僵尸重连监听器、请求控制超时报错、断线立即清理在途指令计时器', async () => {
+  // 1) 主动 disconnect 后再触发 gattserverdisconnected 不会触发僵尸重连
+  const m1 = makeTrainer();
+  const t1 = new FtmsTrainer();
+  await t1.connect();
+  assert.equal(m1.device.connects, 1);
+  t1.disconnect();
+  m1.device.dispatchEvent(new Event('gattserverdisconnected'));
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(t1.state, 'disconnected');
+  assert.equal(m1.device.connects, 1, '主动断开后不应产生僵尸重连');
+
+  // 2) 在途指令无应答时发生断线：pending 立即清理并返回 null，不卡住 2.5s
+  const m2 = makeTrainer({ respond: (b) => (b[0] === 0x11 ? null : 0x01) });
+  const t2 = new FtmsTrainer();
+  await t2.connect();
+  const tStart = Date.now();
+  const pendingCmd = t2.setSimulation({ grade: 5 });
+  await new Promise((r) => setTimeout(r, 20));
+  const reconnected = new Promise((r) => t2.addEventListener('status', (e) => e.detail.state === 'connected' && r()));
+  m2.device.gatt.disconnect();
+  const res = await pendingCmd;
+  assert.equal(res, null);
+  assert.ok(Date.now() - tStart < 1000, '断线应立即清理 pending 计时器');
+  await reconnected;
+  t2.disconnect();
+
+  // 3) 请求控制 (0x00) 超时无应答：setup() 必须报错而非静默假连接
+  const m3 = makeTrainer({ respond: (b) => (b[0] === 0x00 ? null : 0x01) });
+  const t3 = new FtmsTrainer();
+  await assert.rejects(t3.connect(), /未响应控制请求/);
+  assert.notEqual(t3.state, 'connected');
+  assert.equal(m3.device.gatt.connected, false);
+
+  // 4) 握手期突然断线（gattserverdisconnected 在 setup() 抛错前触发）：不得启动僵尸重连循环
+  const m4 = makeTrainer({ respond: () => null });
+  m4.cp.onWrite = async () => {
+    m4.device.gatt.disconnect();
+    throw new Error('GATT disconnected during handshake');
+  };
+  const t4 = new FtmsTrainer();
+  const states4 = [];
+  t4.addEventListener('status', (e) => states4.push(e.detail.state));
+  await assert.rejects(t4.connect(), /未响应控制请求|GATT disconnected/);
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(m4.device.connects, 1, '握手期断线不得启动僵尸重连');
+  assert.equal(t4.state, 'disconnected');
+
+  // 5) 心率带握手期突然断线也不得启动僵尸重连循环
+  const hrChar5 = new MockChar(UUID.HR_MEASUREMENT);
+  const dev5 = new EventTarget();
+  dev5.name = 'Polar Flaky';
+  dev5.connects = 0;
+  dev5.gatt = {
+    connected: false,
+    async connect() {
+      dev5.connects++;
+      this.connected = true;
+      return {
+        getPrimaryService: async () => ({
+          getCharacteristic: async () => {
+            this.disconnect();
+            throw new Error('HR disconnected during handshake');
+          },
+        }),
+      };
+    },
+    disconnect() { this.connected = false; dev5.dispatchEvent(new Event('gattserverdisconnected')); },
+  };
+  Object.defineProperty(globalThis.navigator, 'bluetooth', { configurable: true, value: { requestDevice: async () => dev5 } });
+  const hr5 = new HeartRateMonitor();
+  await assert.rejects(hr5.connect(), /HR disconnected/);
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(dev5.connects, 1, '心率带握手期断线不得启动僵尸重连');
+  assert.equal(hr5.state, 'disconnected');
+  assert.ok(hrChar5);
 });

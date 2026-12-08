@@ -22,14 +22,16 @@ python3 desktop/build.py                                                        
 | 项 | 做法 | 原因 |
 | --- | --- | --- |
 | 页面来源 | 自定义协议 `app://velorealm/app/index.html`，注册为 standard + secure；只提供 `app/` 与 `routes/`，拒绝越出这两个目录的路径 | `file://` 下 ES 模块和 `fetch('../routes/')` 会失败；Web Bluetooth 与防息屏需要安全上下文 |
-| 蓝牙设备选择 | `select-bluetooth-device` 事件 + 自带的选择窗口（`chooser.html`）；扫描期间列表持续刷新，选中后点“连接”，取消或关窗即放弃 | Electron 不像 Chrome 那样自带设备选择器 |
+| 蓝牙设备选择 | `select-bluetooth-device` 事件 + 自带的选择窗口（`chooser.html`）；扫描期间列表原地增量更新，保留选中态、双击直连与滚动位置 | Electron 不像 Chrome 那样自带设备选择器 |
 | 蓝牙配对 | Windows / Linux 上的“确认”“核对 PIN”配对用系统对话框；需要输入 PIN 的设备暂不支持 | 骑行台和心率带通常无需配对 |
-| macOS 蓝牙说明 | 打包时把 `NSBluetoothAlwaysUsageDescription` 改为中文具体用途 | Electron 自带的是通用英文说明 |
-| 后台运行 | `backgroundThrottling: false` | 骑行物理和坡度指令跑在 100 ms 定时器上，窗口被遮挡或最小化时 Chromium 会节流到每秒一次（5 分钟后每分钟一次），导致计时丢失；隐藏页面也拿不到防息屏 |
-| 权限 | 默认全部拒绝，只放行 `screen-wake-lock` | 页面只加载本地内容 |
+| macOS 打包配置 | `build.py` 写入中文蓝牙说明、`LSApplicationCategoryType`（健康健身）、`LSMinimumSystemVersion`（`14.0`）、`velorealm://` URL Scheme，并移除未使用的相机/麦克风权限描述 | 对齐 Velo 套件规范并避免触发无关权限声明 |
+| 后台运行与防息屏 | `backgroundThrottling: false` + 主进程 `powerSaveBlocker`（骑行中通过 preload IPC 开启 `prevent-display-sleep`） | 骑行物理和坡度指令跑在 100 ms 定时器上，窗口被遮挡或最小化时避免 Chromium 节流和系统息屏 |
+| 菜单与防误操作 | 按系统语言提供中/英文菜单，含“打开数据目录”“检查更新…”（查询 GitHub Releases）；骑行进行中对 `Cmd+R` / `Cmd+W` / `Cmd+Q` 弹窗确认 | 防止骑行中途误触刷新或关闭 |
+| 权限 | 默认全部拒绝，只放行 `screen-wake-lock` 与 `clipboard-sanitized-write` | 页面只加载本地内容，剪贴板用于复制 AI 分析与课表文本 |
+| 套件联动 | 注册 `velorealm://` 协议；通过只读检测本机 `Velo/instances/velotrace.json`（仅允许 loopback HTTP）支持完赛后一键同步 FIT 到运行中的 VeloTrace | 与网页版完全解耦，网页版无依赖变化 |
 | 外部链接 | 地图署名等 http(s) 链接交给系统浏览器 | 窗口只显示 `app://velorealm` |
 
-> 数据不会从浏览器迁移：网页版在 `http://localhost:8765` 下保存的骑行历史和设置留在 Chrome 里，桌面版从空数据开始。
+> 数据不会自动从浏览器迁移：网页版在 `http://127.0.0.1:8765` 下保存的数据留在浏览器中，可通过“设置 → 数据备份与迁移…”（或“训练 → 运动员”）导出 JSON 备份并在桌面版导入恢复。
 
 ## 验证记录（2026-12-06，macOS arm64）
 
@@ -47,4 +49,4 @@ python3 desktop/build.py                                                        
 - 真实蓝牙：没有连接过骑行台或心率带，也没有触发过 macOS 蓝牙权限弹窗。真实扫描时的设备列表和连接后断线重连都待真机确认。
 - 应用内导出 FIT / TCX、导入 GPX 的文件选择框，没有在桌面窗口里实际操作。
 - Windows：安装包未编译，配对处理未运行。
-- 新版提醒：项目还没有 GitHub 仓库和 Release，暂未接入。
+- 新版提醒：菜单已接入 GitHub Releases 查询（`mihulejiang/velorealm`），待仓库发布正式 Release 后可做端到端在线更新验证。

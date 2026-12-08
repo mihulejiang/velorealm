@@ -452,3 +452,138 @@ test('功率平滑、长课表续骑折返/绕圈、提前结束与 TCX 转义',
   assert.ok(tcx.includes('A &amp; B &lt;爬坡&gt;'));
   assert.ok(!tcx.includes('<爬坡>'));
 });
+
+test('P0 续骑结束后不截断距离、不误自动完赛、FIT 无 uint32 下溢且持续累计爬升', async () => {
+  const { Route, Ride } = await import('../js/ride.js');
+  const climbJson = {
+    id: 'short-climb', name: '短爬坡', type: 'climb',
+    segments: [{ id: 's1', name: '全程', timed: true, start_m: 0, end_m: 300 }],
+    points: {
+      fields: ['d', 'lat', 'lon', 'ele', 'grade'],
+      data: [[0, 40, 116, 100, 5], [150, 40.001, 116, 107.5, 5], [300, 40.002, 116, 115, 5]],
+    },
+  };
+  const route = new Route(climbJson);
+  const ride = new Ride(route);
+  ride.continueAfterEnd = true;
+  ride.setInput({ power: 260, cadence: 90, heartRate: 145 });
+  // 骑超过 300 m（约 700 m，经过折返下坡再折返上坡）
+  for (let i = 0; i < 1200; i++) {
+    ride.target = i < 900 ? { st: 0, tw: 260 } : { st: 1, tw: 180 };
+    ride.update(0.1);
+  }
+  assert.equal(ride.routeCompleted, true);
+  assert.equal(ride.extended, true);
+  assert.equal(ride.finished, false);
+  assert.ok(ride.dist > 600, `应已续骑超 600 m，实际 ${ride.dist}`);
+  assert.ok(ride.routeFinishElapsed > 0 && ride.routeFinishElapsed < ride.elapsed, '应记录首次过线用时');
+  assert.ok(ride.eleGain > 15, `折返再上坡应继续累计爬升：${ride.eleGain}`);
+
+  // 模拟课表结束/取消导致 continueAfterEnd 变为 false：绝不能把 dist 截断回 300 m 或强制完赛
+  const distBefore = ride.dist;
+  ride.continueAfterEnd = false;
+  ride.target = null;
+  for (let i = 0; i < 100; i++) ride.update(0.1);
+  assert.equal(ride.finished, false, '续骑后课表结束不应自动完赛');
+  assert.ok(ride.dist > distBefore, '距离必须保持单调递增，不可回退截断');
+  for (let i = 1; i < ride.samples.length; i++) {
+    assert.ok(ride.samples[i].d >= ride.samples[i - 1].d, `样本距离应单调不减 @${i}`);
+  }
+  assert.equal(ride.finishNow(), true);
+  const workout = {
+    name: '长课表',
+    steps: [
+      { label: '主课', intensity: 'active', kind: 'fixed', dur: 90, watts: [260, 260] },
+      { label: '放松', intensity: 'cooldown', kind: 'fixed', dur: 30, watts: [180, 180] },
+    ],
+  };
+  const fit = rideToFit(ride, { ftp: 250, workout });
+  assert.equal(fitCrc(fit), 0, '整文件 CRC 应为 0');
+  const laps = walkFit(fit).filter((m) => m.global === 19);
+  assert.equal(laps.length, 3);
+  for (const lap of laps) {
+    assert.ok(lap.fields[9] >= 0 && lap.fields[9] <= Math.round(ride.dist * 100) + 100, `分圈距离异常（可能 uint32 下溢）：${lap.fields[9]}`);
+  }
+
+  // 防御性测试：即使传入异常回退距离的脏记录，FIT 也不会写出 uint32 下溢值
+  const badRide = {
+    startWall: new Date('2026-12-08T08:00:00Z'),
+    elapsed: 10,
+    dist: 50,
+    energyJ: 2000,
+    avgPower: 200,
+    samples: [
+      { t: 0, d: 0, lat: 40, lon: 116, ele: 100, power: 200, cadence: 90, hr: 140, speed: 10, st: 0, tw: 200 },
+      { t: 5, d: 100, lat: 40, lon: 116, ele: 100, power: 200, cadence: 90, hr: 140, speed: 10, st: 1, tw: 200 },
+      { t: 10, d: 50, lat: 40, lon: 116, ele: 100, power: 200, cadence: 90, hr: 140, speed: 10, st: 1, tw: 200 },
+    ],
+  };
+  const safeFit = rideToFit(badRide, { ftp: 200, workout });
+  assert.equal(fitCrc(safeFit), 0);
+  const safeLaps = walkFit(safeFit).filter((m) => m.global === 19);
+  assert.equal(safeLaps[1].fields[9], 0, '负距离差应钳制为 0 而非下溢');
+});
+
+test('P0 提前结束不污染 PB，续骑按 routeElapsed 参与 PB，无过线时间的旧续骑排除', async () => {
+  const { bests, recordRouteElapsed } = await import('../js/history.js');
+  const partialShort = { id: 'p1', elapsed: 30, partial: true, segments: {} };
+  const fullNormal = { id: 'f1', elapsed: 420, segments: { climb: 200 } };
+  const extendedTimed = { id: 'e1', elapsed: 1800, extended: true, routeElapsed: 390, segments: { climb: 185 } };
+  const extendedLegacy = { id: 'e2', elapsed: 300, extended: true, segments: {} };
+
+  assert.equal(recordRouteElapsed(partialShort), null);
+  assert.equal(recordRouteElapsed(extendedLegacy), null);
+  assert.equal(recordRouteElapsed(extendedTimed), 390);
+  assert.equal(bests([partialShort]).best, null, '只有提前结束记录时不应产生 PB');
+  assert.equal(bests([partialShort, fullNormal]).best.id, 'f1', '提前结束的短记录不应覆盖完赛 PB');
+  assert.equal(bests([fullNormal, extendedTimed, extendedLegacy]).best.id, 'e1', '续骑应按 routeElapsed 参与 PB 比较');
+  assert.equal(bests([fullNormal, extendedTimed]).seg.climb, 185);
+});
+
+test('P0 aheadGrades：非续骑越界返回 null 不出假绿条，续骑折返/绕圈准确采样', async () => {
+  const { aheadGrades } = await import('../js/ride.js');
+  const r = syntheticRoute(); // 0-1000m 0%, 1000-2000m +5%
+  const nearEnd = aheadGrades(r, 1800, false, 10, 100);
+  assert.equal(nearEnd.length, 10);
+  assert.ok(Math.abs(nearEnd[0] - 5) < 0.2 && Math.abs(nearEnd[1] - 5) < 0.2);
+  assert.deepEqual(nearEnd.slice(2), Array(8).fill(null), '超出路线终点的柱应返回 null');
+
+  const cont = aheadGrades(r, 1800, true, 10, 100);
+  assert.ok(cont.every((g) => g != null), '续骑模式前方 1 km 全部有效');
+  assert.ok(cont[0] > 4 && cont[1] > 4, '到终点前仍是 +5% 上坡');
+  assert.ok(cont[2] < -4 && cont[5] < -4, '折返后变为 -5% 下坡');
+});
+
+test('P1 PowerSmoother 1Hz 单零不误归零、负功率钳制、ERG 螺旋死锁保护与 GPX 实体反转义', async () => {
+  const { PowerSmoother, shouldSuspendErg, Ride } = await import('../js/ride.js');
+  const { parseGpx } = await import('../js/route-build.js');
+  // 1 Hz 骑行台：t=0 200W, t=1000 200W, t=2000 0W → 在 t=2600（仅 0.6s）不可过早归零
+  const sm = new PowerSmoother(3000);
+  sm.push(200, 0);
+  sm.push(200, 1000);
+  sm.push(0, 2000);
+  assert.equal(Math.round(sm.value(2600)), 133, '0.6s 单个 0W 不应归零，应为 3 点均值 133 W');
+  assert.equal(sm.value(3400), 100, '1.4s 仍未满 1.5s，不应归零，应为窗口内 2 点均值 100 W');
+  assert.equal(sm.value(3500), 0, '连续 0W 满 1.5s 归零');
+  sm.push(220, 3600);
+  assert.equal(sm.value(3600), 140, '恢复踩踏后立刻恢复平滑功率（3 点均值 140 W）');
+
+  // 负功率/负踏频在 record() 钳制为 0
+  const ride = new Ride(syntheticRoute());
+  ride.setInput({ power: -35, cadence: -10 });
+  ride.record();
+  assert.equal(ride.samples[0].power, 0);
+  assert.equal(ride.samples[0].cadence, 0);
+
+  // ERG 螺旋死锁保护
+  assert.equal(shouldSuspendErg({ started: true, paused: false, autoPaused: false, dataAgeMs: 500, zeroCadenceMs: 0 }), false);
+  assert.equal(shouldSuspendErg({ started: false, paused: false, autoPaused: false, dataAgeMs: 0, zeroCadenceMs: 0 }), true);
+  assert.equal(shouldSuspendErg({ started: true, paused: true, autoPaused: false, dataAgeMs: 0, zeroCadenceMs: 0 }), true);
+  assert.equal(shouldSuspendErg({ started: true, paused: false, autoPaused: true, dataAgeMs: 0, zeroCadenceMs: 0 }), true);
+  assert.equal(shouldSuspendErg({ started: true, paused: false, autoPaused: false, dataAgeMs: 3100, zeroCadenceMs: 0 }), true);
+  assert.equal(shouldSuspendErg({ started: true, paused: false, autoPaused: false, dataAgeMs: 200, zeroCadenceMs: 3100 }), true);
+
+  // GPX XML 实体单遍反转义（避免 &amp;lt; 被二次反转义成 <）
+  const parsed = parseGpx('<gpx><trk><name>&amp;lt;坡&amp;gt; &quot;1&quot; &apos;A&apos;</name><trkseg><trkpt lat="40" lon="116"/><trkpt lat="40.01" lon="116"/></trkseg></trk></gpx>');
+  assert.equal(parsed.name, '&lt;坡&gt; "1" \'A\'');
+});

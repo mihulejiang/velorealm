@@ -41,15 +41,22 @@ export function initTraining(ctx) {
 
   $('btnTraining').onclick = (e) => { e.stopPropagation(); isOpen() ? close() : open(); };
   $('btnTrainClose').onclick = close;
-  $('trainTabs').addEventListener('click', (e) => {
+  $('trainTabs').addEventListener('click', async (e) => {
     const t = e.target.closest('[data-tab]')?.dataset.tab;
-    if (!t) return;
-    if (editing && !confirm('放弃未保存的课表修改？')) return;
+    if (!t || t === tab) return;
+    if (editing) {
+      const ok = await ctx.confirmDialog({ title: '放弃未保存的修改？', body: '当前课表编辑内容尚未保存，切换标签会丢失这些修改。', okText: '放弃修改', danger: true });
+      if (!ok) return;
+    }
     editing = null; tab = t; render();
   });
 
   async function render() {
-    document.querySelectorAll('#trainTabs [data-tab]').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+    document.querySelectorAll('#trainTabs [data-tab]').forEach((b) => {
+      const active = b.dataset.tab === tab;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
     try {
       if (tab === 'plan') await renderPlan();
       else if (tab === 'library') editing ? renderEditor() : renderLibrary();
@@ -63,7 +70,7 @@ export function initTraining(ctx) {
 
   // ---------- 计划 ----------
   const workoutOptions = () => {
-    const opt = (w) => `<option value="${w.id}">${esc(w.name)}</option>`;
+    const opt = (w) => `<option value="${esc(w.id)}">${esc(w.name)}</option>`;
     const mine = state.library.filter((w) => !w.builtin);
     return `<optgroup label="内置课表">${state.library.filter((w) => w.builtin).map(opt).join('')}</optgroup>`
       + (mine.length ? `<optgroup label="我的课表">${mine.map(opt).join('')}</optgroup>` : '');
@@ -79,14 +86,14 @@ export function initTraining(ctx) {
       const items = d.items.map(({ plan, workout, est, ride, load }) => {
         const status = ride ? 'done' : d.date < today ? 'missed' : 'pending';
         const statusTxt = ride ? '<span data-icon="check" data-size="12"></span>已完成' : status === 'missed' ? '未完成' : d.date === today ? '今天' : '';
-        return `<div class="p-item ${status}" data-plan="${plan.id}" data-wid="${plan.workoutId}" ${ride ? `data-ride="${encodeURIComponent(ride.id)}"` : ''}>
+        return `<div class="p-item ${status}" data-plan="${esc(plan.id)}" data-wid="${esc(plan.workoutId)}" ${ride ? `data-ride="${encodeURIComponent(ride.id)}"` : ''}>
           <div class="p-top"><span class="p-name" title="${esc(workout?.note || '')}">${workout ? esc(workout.name) : '（课表已删除）'}</span><span class="p-status">${statusTxt}</span></div>
           ${workout ? `<div class="wk-strip mini">${ctx.stripHtml(workout.steps, d.ftp)}</div>` : ''}
           <div class="p-meta">${est ? `${fmtTime(est.total)} · TSS ${r0(est.tss)}` : ''}${load ? ` · 实际 ${r0(load.tss)}` : ''}</div>
           <div class="p-acts">
             ${workout && !ride ? '<button class="mini txt" data-pa="ride" title="选为当前训练">骑这个</button>' : ''}
             ${ride ? '<button class="mini txt" data-pa="view" title="查看这次骑行的统计与完成情况">查看</button>' : ''}
-            <button class="mini" data-pa="del" title="从计划中移除"><span data-icon="x" data-size="12"></span></button>
+            <button class="mini" data-pa="del" title="从计划中移除" aria-label="从计划中移除"><span data-icon="x" data-size="12"></span></button>
           </div>
         </div>`;
       }).join('');
@@ -95,7 +102,7 @@ export function initTraining(ctx) {
       return `<div class="day ${d.date === today ? 'today' : ''} ${d.date < today ? 'past' : ''}">
         <div class="day-head"><span class="eyebrow">${WEEKDAY[i]}</span><b>${md(d.date)}</b></div>
         ${items}${extra}
-        <select class="p-add select-input" data-date="${d.date}" title="在这天安排课表"><option value="">＋ 安排课表</option>${opts}</select>
+        <select class="p-add select-input" data-date="${esc(d.date)}" title="在这天安排课表" aria-label="在 ${esc(d.date)} 安排课表"><option value="">＋ 安排课表</option>${opts}</select>
       </div>`;
     };
     body.innerHTML = `<div class="plan-head">
@@ -131,11 +138,23 @@ export function initTraining(ctx) {
       ctx.toast(`已安排到 ${dateIn.value}`);
       ctx.log('info', `已安排 ${dateIn.value}：${findWorkout(id, state.library)?.name}`);
       dateIn.value = '';
+      dateIn.classList.remove('visible');
+      dateIn.setAttribute('aria-hidden', 'true');
+      dateIn.tabIndex = -1;
       ctx.onPlansChanged();
       return;
     }
     const ath = e.target.closest('[data-ath]');
     if (ath) onAthleteChange(ath);
+  });
+
+  body.addEventListener('focusout', (e) => {
+    const dateIn = e.target.closest('input.l-date.visible');
+    if (dateIn) {
+      dateIn.classList.remove('visible');
+      dateIn.setAttribute('aria-hidden', 'true');
+      dateIn.tabIndex = -1;
+    }
   });
 
   body.addEventListener('click', async (e) => {
@@ -154,7 +173,7 @@ export function initTraining(ctx) {
       ctx.onPlansChanged();
       return;
     }
-    if (btn.dataset.pa === 'ride' && item) { useWorkout(item.dataset.wid); return; }
+    if (btn.dataset.pa === 'ride' && item) { await useWorkout(item.dataset.wid); return; }
     const rideId = (btn.dataset.pa === 'view' ? item : btn).dataset?.ride;
     if (rideId) {
       const rec = (await store.listHistory()).find((r) => r.id === decodeURIComponent(rideId));
@@ -166,11 +185,17 @@ export function initTraining(ctx) {
     const l = btn.dataset.l;
     if (l === 'new') { editing = { id: null, name: '', note: '', text: NEW_TEMPLATE }; render(); return; }
     if (l === 'import') { $('wkFile').click(); return; }
-    if (l === 'ride' && row) { useWorkout(row.dataset.id); return; }
+    if (l === 'ride' && row) { await useWorkout(row.dataset.id); return; }
     if (l === 'plan' && row) {
       const input = row.querySelector('input.l-date');
       input.value = '';
-      try { input.showPicker(); } catch { input.focus(); input.click(); }
+      if (typeof input.showPicker === 'function') {
+        try { input.showPicker(); return; } catch { /* 降级为内联显示日期输入框 */ }
+      }
+      input.classList.add('visible');
+      input.removeAttribute('aria-hidden');
+      input.tabIndex = 0;
+      input.focus();
       return;
     }
     if (l === 'edit' && row) {
@@ -186,7 +211,13 @@ export function initTraining(ctx) {
     }
     if (l === 'del' && row) {
       const w = findWorkout(row.dataset.id, state.library);
-      if (!confirm(`删除课表“${w.name}”？删除后无法恢复；已安排的计划会显示为“课表已删除”，已有骑行记录不受影响。`)) return;
+      const ok = await ctx.confirmDialog({
+        title: `删除课表“${w.name}”？`,
+        body: '删除后无法恢复；已安排的计划会显示为“课表已删除”，已有骑行记录不受影响。',
+        okText: '删除课表',
+        danger: true,
+      });
+      if (!ok) return;
       await store.deleteWorkout(w.id);
       ctx.log('info', `已删除课表 ${w.name}`);
       if (settings.workout === w.id && !state.ride?.started) ctx.selectWorkout('');
@@ -209,8 +240,15 @@ export function initTraining(ctx) {
     if (btn.dataset.hdel) { setHistory(settings.ftpHistory.filter((h) => h.date !== btn.dataset.hdel)); return; }
   });
 
-  function useWorkout(id) {
-    if (state.ride?.started && !state.ride.finished && !confirm('正在骑行：切换后新课表从现在开始，继续？')) return;
+  async function useWorkout(id) {
+    if (state.ride?.started && !state.ride.finished) {
+      const ok = await ctx.confirmDialog({
+        title: '切换训练课表？',
+        body: '当前正在骑行，切换后新课表将从现在重新开始计时。',
+        okText: '切换课表',
+      });
+      if (!ok) return;
+    }
     ctx.selectWorkout(id);
     close();
     ctx.toast(`已选用：${findWorkout(id, state.library)?.name}`);
@@ -220,7 +258,7 @@ export function initTraining(ctx) {
   function renderLibrary() {
     const row = (w) => {
       const est = estimate(w);
-      return `<div class="lib-item" data-id="${w.id}">
+      return `<div class="lib-item" data-id="${esc(w.id)}">
         <div class="lib-main">
           <div class="lib-title">${esc(w.name)}${w.builtin ? '<span class="tag">内置</span>' : w.source && w.source !== 'text' ? `<span class="tag">${esc(w.source.toUpperCase())}</span>` : ''}${settings.workout === w.id ? '<span class="tag on">已选用</span>' : ''}</div>
           <div class="lib-meta">${fmtTime(est.total)} · IF ${est.if == null ? '--' : est.if.toFixed(2)} · TSS ${r0(est.tss)}${est.freeSec ? ` · 含自由骑 ${fmtTime(est.freeSec)}` : ''}${w.note ? ` · ${esc(w.note)}` : ''}</div>
@@ -228,10 +266,10 @@ export function initTraining(ctx) {
         <div class="wk-strip">${ctx.stripHtml(w.steps, settings.ftp)}</div>
         <div class="lib-acts">
           <button class="btn sm primary" data-l="ride">骑这个</button>
-          <button class="btn sm" data-l="plan" title="安排到某一天"><span data-icon="calendar" data-size="14"></span>安排</button><input type="date" class="l-date" tabindex="-1" aria-hidden="true">
-          <button class="icon-btn" data-l="edit" title="${w.builtin ? '另存一份再编辑' : '编辑'}"><span data-icon="pencil" data-size="14"></span></button>
-          <button class="icon-btn" data-l="copy" title="复制课表文本（可发给 AI 或别处）"><span data-icon="copy" data-size="14"></span></button>
-          ${w.builtin ? '' : '<button class="icon-btn danger" data-l="del" title="删除"><span data-icon="trash" data-size="14"></span></button>'}
+          <button class="btn sm" data-l="plan" title="安排到某一天"><span data-icon="calendar" data-size="14"></span>安排</button><input type="date" class="l-date text-input" tabindex="-1" aria-hidden="true" aria-label="选择安排日期">
+          <button class="icon-btn" data-l="edit" title="${w.builtin ? '另存一份再编辑' : '编辑'}" aria-label="${w.builtin ? '另存一份再编辑' : '编辑'}"><span data-icon="pencil" data-size="14"></span></button>
+          <button class="icon-btn" data-l="copy" title="复制课表文本（可发给 AI 或别处）" aria-label="复制课表文本"><span data-icon="copy" data-size="14"></span></button>
+          ${w.builtin ? '' : '<button class="icon-btn danger" data-l="del" title="删除" aria-label="删除课表"><span data-icon="trash" data-size="14"></span></button>'}
         </div>
       </div>`;
     };
@@ -328,14 +366,14 @@ export function initTraining(ctx) {
     const hz = hb ? HR_ZONES.map((z, i) => `<span><i style="background:${z.color}"></i>Z${z.z} ${z.name} ${i === 0 ? `≤${hb[0]}` : i === 4 ? `>${hb[3]}` : `${hb[i - 1] + 1}–${hb[i]}`}</span>`).join('') : '';
     const hist = [...settings.ftpHistory].reverse();
     body.innerHTML = `<div class="ath">
-      <div class="ath-grid">${FIELDS.map(([k, label, unit, lo, hi, hint]) => `<label class="row" title="${hint}"><span>${label}${hint ? `<small>${hint}</small>` : ''}</span>
-        <span class="num-input"><input data-ath="${k}" type="number" min="${lo}" max="${hi}" step="${k === 'wPrimeKj' ? 0.5 : 1}" value="${settings[k] ?? ''}" placeholder="未填"><em>${unit}</em></span></label>`).join('')}</div>
+      <div class="ath-grid">${FIELDS.map(([k, label, unit, lo, hi, hint]) => `<label class="row" title="${esc(hint)}"><span>${esc(label)}${hint ? `<small>${esc(hint)}</small>` : ''}</span>
+        <span class="num-input"><input data-ath="${esc(k)}" type="number" min="${lo}" max="${hi}" step="${k === 'wPrimeKj' ? 0.5 : 1}" value="${esc(settings[k] ?? '')}" placeholder="未填"><em>${esc(unit)}</em></span></label>`).join('')}</div>
       <div class="ath-side">
-        <div class="ath-block"><div class="eyebrow">功率区间（FTP ${ftp} W）</div><div class="zone-legend col">${pz}</div></div>
-        <div class="ath-block"><div class="eyebrow">心率区间${basis ? `（${basis.label} ${basis.ref}）` : ''}</div>${hz ? `<div class="zone-legend col">${hz}</div>` : '<p class="hint">填写 LTHR 或最大心率后显示</p>'}</div>
+        <div class="ath-block"><div class="eyebrow">功率区间（FTP ${esc(ftp)} W）</div><div class="zone-legend col">${pz}</div></div>
+        <div class="ath-block"><div class="eyebrow">心率区间${basis ? `（${esc(basis.label)} ${esc(basis.ref)}）` : ''}</div>${hz ? `<div class="zone-legend col">${hz}</div>` : '<p class="hint">填写 LTHR 或最大心率后显示</p>'}</div>
       </div>
       <div class="ath-block wide"><div class="eyebrow">FTP 历史</div>
-        <table class="hist"><tbody>${hist.length ? hist.map((h) => `<tr><td>${h.date}</td><td><b>${h.ftp}</b> W</td><td><button class="icon-btn danger" data-hdel="${h.date}" title="删除这条"><span data-icon="trash" data-size="14"></span></button></td></tr>`).join('') : `<tr><td colspan="3" class="hint">还没有历史；当前 FTP ${ftp} W。改 FTP 时会自动记录</td></tr>`}</tbody></table>
+        <table class="hist"><tbody>${hist.length ? hist.map((h) => `<tr><td>${esc(h.date)}</td><td><b>${esc(h.ftp)}</b> W</td><td><button class="icon-btn danger" data-hdel="${esc(h.date)}" title="删除这条" aria-label="删除 ${esc(h.date)} 的 FTP 记录"><span data-icon="trash" data-size="14"></span></button></td></tr>`).join('') : `<tr><td colspan="3" class="hint">还没有历史；当前 FTP ${esc(ftp)} W。改 FTP 时会自动记录</td></tr>`}</tbody></table>
         <div class="hist-add"><input type="date" id="fhDate" class="text-input" value="${isoDate()}"><span class="num-input"><input id="fhFtp" type="number" min="50" max="600" placeholder="FTP"><em>W</em></span><button class="btn sm" data-a="hist-add"><span data-icon="plus" data-size="14"></span>补记</button></div>
         <p class="hint">每次骑行保存当时的 FTP；计划按当天生效的 FTP 估算 TSS。补记过去的测试结果后，当前 FTP 取今天生效的那条。</p>
       </div>

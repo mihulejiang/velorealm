@@ -258,3 +258,95 @@ test('FIT：写入课表步骤、按步骤分圈、会话 NP/TSS/IF/阈值功率
   const plain = walkFit(rideToFit(ride));
   assert.deepEqual([26, 27, 19].map((g) => plain.filter((m) => m.global === g).length), [0, 0, 1], '没有课表时不写课表、只有一圈');
 });
+
+test('P0 计划完成判定：提前结束短骑行不标绿，显式 workoutCompleted 与 80% 兼容逻辑及缓存清理', async () => {
+  const { planWeek, pendingPlanFor, rideLoad, clearRideLoadCache, isPlanRideCompleted } = await import('../js/plan.js');
+  const monday = weekStart('2026-12-06');
+  const plans = [{ id: 'p1', date: '2026-12-06', workoutId: 'sweetspot-3x10' }]; // 60 分钟 = 3600 s
+  const shortAbort = {
+    id: 'r-short', startWall: '2026-12-06T09:00:00', ftp: 200, partial: true, workoutCompleted: false,
+    elapsed: 30, workout: { id: 'sweetspot-3x10' }, samples: Array.from({ length: 30 }, () => ({ power: 180 })),
+  };
+  let wk = planWeek({ monday, plans, rides: [shortAbort], library: BUILTIN_WORKOUTS, ftpHistory: [], ftp: 200 });
+  const sun = wk.days[6];
+  assert.equal(sun.items[0].ride, null, '30 秒提前结束不应把 60 分钟计划标绿');
+  assert.equal(sun.extra.length, 1, '未完成课表的骑行仍保留在当天额外骑行中计入负荷');
+  assert.equal(pendingPlanFor('2026-12-06', plans, [shortAbort], BUILTIN_WORKOUTS)?.id, 'p1', '待完成计划仍应保留');
+
+  // 即使 routeCompleted（partial 不为 true），只要 workoutCompleted === false 也不算完成计划
+  assert.equal(isPlanRideCompleted({ workoutCompleted: false, samples: Array(3600).fill({ power: 180 }) }, 3600), false);
+  // 显式完成课表（即使路线未骑完 partial: true）算完成计划
+  const wkDone = { ...shortAbort, id: 'r-done', workoutCompleted: true };
+  wk = planWeek({ monday, plans, rides: [wkDone], library: BUILTIN_WORKOUTS, ftpHistory: [], ftp: 200 });
+  assert.equal(wk.days[6].items[0].ride?.id, 'r-done');
+  assert.equal(pendingPlanFor('2026-12-06', plans, [wkDone], BUILTIN_WORKOUTS), null);
+
+  // 旧记录无 workoutCompleted 且 partial: true：低于 80% 不算，>= 80% 算
+  assert.equal(isPlanRideCompleted({ partial: true, samples: Array(1000).fill({ power: 180 }) }, 3600), false);
+  assert.equal(isPlanRideCompleted({ partial: true, samples: Array(2900).fill({ power: 180 }) }, 3600), true);
+
+  // clearRideLoadCache 使缓存失效
+  const recA = { id: 'same', ftp: 200, samples: Array.from({ length: 60 }, () => ({ power: 200 })) };
+  const recB = { id: 'same', ftp: 200, samples: Array.from({ length: 60 }, () => ({ power: 300 })) };
+  const l1 = rideLoad(recA, 200);
+  clearRideLoadCache();
+  const l2 = rideLoad(recB, 200);
+  assert.ok(l2.np > l1.np, '清缓存后同 ID 新记录应重新计算 NP');
+});
+
+test('P1 ZWO 单引号属性与实体单遍反转义 + importBackup schema 校验', async () => {
+  const { validateBackup } = await import('../js/store.js');
+  const zwo = `<workout_file><name>&amp;lt;Single&amp;gt;</name><workout>
+    <SteadyState Duration='300' Power='0.85' Cadence='92'/>
+    <FreeRide Duration='60'/>
+  </workout></workout_file>`;
+  const parsed = importWorkoutFile('single.zwo', zwo);
+  assert.equal(parsed.name, '&lt;Single&gt;');
+  assert.equal(parsed.steps.length, 2);
+  assert.deepEqual([parsed.steps[0].dur, parsed.steps[0].a, parsed.steps[0].cad], [300, 85, [92, 92]]);
+
+  // validateBackup：合法项保留、异常项剔除计数、设置按白名单钳制、非法 schema 报错
+  assert.throws(() => validateBackup({ schema: 'bad/1' }), /有效的 VeloRealm 备份/);
+  assert.throws(() => validateBackup({ schema: 'velorealm.backup/1', rides: 'not-array' }), /格式无效/);
+  const clean = validateBackup({
+    schema: 'velorealm.backup/1',
+    settings: { ftp: 9999, difficulty: -20, basemap: 'evil', camera: 'chase', terrain: true, unknownKey: 'x', ftpHistory: [{ date: '2026-12-01', ftp: 250 }, { date: 'bad', ftp: 250 }] },
+    routes: [
+      { id: 'r1', name: 'OK', summary: { length_m: 1000, gain_m: 20 }, points: { fields: ['d', 'lat', 'lon', 'ele', 'grade'], data: [[0, 40, 116, 50, 0], [1000, 40.01, 116, 70, 2]] } },
+      { id: 'bad-route', name: 'Missing points' },
+    ],
+    workouts: [
+      { id: 'w1', name: 'OK', steps: [{ dur: 60, kind: 'fixed', a: 90, b: 90 }, { dur: 30, kind: 'free', a: null, b: null }] },
+      { id: 'w2', name: 'Zero dur', steps: [{ dur: 0, kind: 'fixed', a: 90, b: 90 }] },
+      { id: 'w3', name: 'Bad target', steps: [{ dur: 60, kind: 'fixed', a: '<script>', b: 90 }] },
+    ],
+    plans: [
+      { id: 'p1', date: '2026-12-08', workoutId: 'w1' },
+      { id: 'p2', date: '2026/12/08', workoutId: 'w1' },
+    ],
+    rides: [
+      {
+        id: 'h1', routeId: 'r1', routeName: 'OK', startWall: '2026-12-08T08:00:00Z', elapsed: 60, dist: 500, ftp: 220,
+        workout: { id: 'w1', name: 'OK', scale: 1, steps: [{ label: '热身', dur: 60, watts: [180, 180] }, { label: '自由', dur: 30, watts: null }] },
+        samples: [{ t: 0, d: 0, lat: 40, lon: 116, ele: 50 }],
+      },
+      { id: 'h2', routeId: 'r1', routeName: 'Bad', startWall: 'not-a-date', elapsed: 60, dist: 500, samples: [] },
+      { id: 'h3', routeId: 'r1', routeName: 'XSS FTP', startWall: '2026-12-08T08:10:00Z', elapsed: 60, dist: 500, ftp: '200"><img src=x onerror=alert(1)>', samples: [] },
+      {
+        id: 'h4', routeId: 'r1', routeName: 'XSS Watts', startWall: '2026-12-08T08:20:00Z', elapsed: 60, dist: 500, ftp: 200,
+        workout: { id: 'w1', name: 'Evil', steps: [{ label: 'S', dur: 60, watts: ['<img src=x onerror=1>', 200] }] },
+        samples: [],
+      },
+    ],
+  });
+  assert.equal(clean.routes.length, 1); assert.equal(clean.skipped.routes, 1);
+  assert.equal(clean.workouts.length, 1); assert.equal(clean.skipped.workouts, 2);
+  assert.equal(clean.plans.length, 1); assert.equal(clean.skipped.plans, 1);
+  assert.equal(clean.rides.length, 1); assert.equal(clean.skipped.rides, 3);
+  assert.equal(clean.settings.ftp, 600);
+  assert.equal(clean.settings.difficulty, 0);
+  assert.equal(clean.settings.basemap, undefined);
+  assert.equal(clean.settings.unknownKey, undefined);
+  assert.equal(clean.settings.camera, 'chase');
+  assert.deepEqual(clean.settings.ftpHistory, [{ date: '2026-12-01', ftp: 250 }]);
+});

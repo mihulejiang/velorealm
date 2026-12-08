@@ -100,6 +100,8 @@ const FIT_W = (w) => (w == null ? null : Math.round(w) + 1000); // 自定义功�
 
 /** 一段记录点的汇总（lap / session 共用） */
 function totalsOf(pts, elapsedSec, dist) {
+  elapsedSec = Math.max(0, elapsedSec || 0);
+  dist = Math.max(0, dist || 0);
   let asc = 0, desc = 0, maxSpd = 0, maxP = 0, maxHr = 0, maxCad = 0, hrSum = 0, hrN = 0, cadSum = 0, cadN = 0, pSum = 0;
   pts.forEach((p, i) => {
     if (i) { const de = p.ele - pts[i - 1].ele; if (de > 0) asc += de; else desc -= de; }
@@ -164,7 +166,7 @@ export function rideToFit(ride, { ftp = null, workout = null } = {}) {
     w.message('record', {
       timestamp: ts(p.t), position_lat: semi(p.lat), position_long: semi(p.lon),
       altitude: p.ele == null ? null : (p.ele + 500) * 5, heart_rate: clampInvalid(p.hr || null, 255), cadence: clampInvalid(p.cadence, 255),
-      distance: p.d * 100, speed: clampInvalid((p.speed || 0) * 1000, 65535), power: clampInvalid(p.power, 65535),
+      distance: Math.max(0, p.d || 0) * 100, speed: clampInvalid((p.speed || 0) * 1000, 65535), power: clampInvalid(p.power, 65535),
     });
   }
   w.message('event', { timestamp: tEnd, event: 0, event_type: 4 }); // timer stop_all
@@ -174,14 +176,16 @@ export function rideToFit(ride, { ftp = null, workout = null } = {}) {
   let startT = 0, startD = 0;
   groups.forEach((g, k) => {
     const nextFirst = groups[k + 1]?.pts[0];
-    const endT = nextFirst ? nextFirst.t : ride.elapsed;
-    const endD = nextFirst ? nextFirst.d : ride.dist;
+    const endT = Math.max(startT, nextFirst ? nextFirst.t : ride.elapsed);
+    const endD = Math.max(startD, nextFirst ? nextFirst.d : ride.dist);
+    const lapSec = Math.max(0, endT - startT);
+    const lapDist = Math.max(0, endD - startD);
     const first = g.pts[0], last = g.pts.at(-1);
-    const tot = totalsOf(g.pts, endT - startT, endD - startD);
+    const tot = totalsOf(g.pts, lapSec, lapDist);
     w.message('lap', {
       ...tot, timestamp: ts(endT), start_time: ts(startT), event: 9, event_type: 1,
       start_position_lat: semi(first.lat), start_position_long: semi(first.lon), end_position_lat: semi(last.lat), end_position_long: semi(last.lon),
-      total_calories: ((tot.avg_power || 0) * (endT - startT)) / 4184 / 0.24,
+      total_calories: ((tot.avg_power || 0) * lapSec) / 4184 / 0.24,
       lap_trigger: nextFirst ? 0 : 7, sport: 2,
       normalized_power: normalizedPower(g.pts.map((p) => Math.max(0, p.power || 0))), wkt_step_index: g.st,
     });

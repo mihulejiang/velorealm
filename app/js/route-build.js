@@ -29,7 +29,8 @@ export function parseGpx(text) {
   let points = pick('trkpt');
   if (points.length < 2) points = pick('rtept');
   const nameM = /<(?:trk|rte|metadata)\b[^>]*>[\s\S]*?<name>\s*(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?\s*<\/name>/.exec(text);
-  const name = nameM?.[1]?.trim().replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>') || null;
+  const ENT = { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' };
+  const name = nameM?.[1]?.trim().replace(/&(lt|gt|quot|apos|amp);/g, (_, e) => ENT[e]) || null;
   return { name, points };
 }
 
@@ -173,10 +174,14 @@ export function terrariumSampler(z = 14) {
         const res = await fetch(`https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`);
         if (!res.ok) throw new Error(`地形瓦片 ${key} 下载失败（HTTP ${res.status}）`);
         const bmp = await createImageBitmap(await res.blob());
-        const cv = new OffscreenCanvas(256, 256);
-        const ctx = cv.getContext('2d', { willReadFrequently: true });
-        ctx.drawImage(bmp, 0, 0);
-        return ctx.getImageData(0, 0, 256, 256).data;
+        try {
+          const cv = new OffscreenCanvas(256, 256);
+          const ctx = cv.getContext('2d', { willReadFrequently: true });
+          ctx.drawImage(bmp, 0, 0);
+          return ctx.getImageData(0, 0, 256, 256).data;
+        } finally {
+          bmp.close();
+        }
       })());
     }
     return tiles.get(key);

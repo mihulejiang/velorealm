@@ -10,22 +10,38 @@ export function historyRecord(ride, routeKey, routeName) {
   const startWall = (ride.startWall ?? new Date()).toISOString();
   let gain = 0;
   for (let i = 1; i < ride.samples.length; i++) gain += Math.max(0, ride.samples[i].ele - ride.samples[i - 1].ele);
+  const extended = !!(ride.extended || (ride.route?.length > 0 && ride.dist > ride.route.length + 1));
+  const routeCompleted = !!ride.routeCompleted;
+  const routeElapsed = routeCompleted
+    ? (Number.isFinite(ride.routeFinishElapsed) ? ride.routeFinishElapsed : (!extended ? ride.elapsed : null))
+    : null;
   return {
     id: `${routeKey}|${startWall}`, routeId: routeKey, routeName, startWall,
     elapsed: ride.elapsed, moving: ride.moving, dist: ride.dist, avgPower: ride.avgPower, energyJ: ride.energyJ, gain,
+    routeCompleted, extended, routeElapsed,
     rider: ride.rider, segments, samples: ride.samples,
   };
 }
 
-/** 个人最好：整条路线最快一次，以及各计时段最快用时 */
+/** 参与整条路线 PB 比较的完赛用时；提前结束或未记录过线时间的续骑记录返回 null */
+export function recordRouteElapsed(r) {
+  if (!r || r.partial) return null;
+  if (Number.isFinite(r.routeElapsed)) return r.routeElapsed;
+  if (r.extended) return null;
+  return Number.isFinite(r.elapsed) ? r.elapsed : null;
+}
+
+/** 个人最好：整条路线最快一次（排除提前结束与无过线时间的续骑），以及各计时段最快用时 */
 export function bests(records) {
   let best = null;
+  let bestTime = Infinity;
   const seg = {};
   for (const r of records) {
-    if (!best || r.elapsed < best.elapsed) best = r;
+    const rt = recordRouteElapsed(r);
+    if (rt != null && rt < bestTime) { best = r; bestTime = rt; }
     for (const [id, t] of Object.entries(r.segments || {})) if (!(seg[id] <= t)) seg[id] = t;
   }
-  return { best, seg };
+  return { best, bestTime: best ? bestTime : null, seg };
 }
 
 /** 幽灵骑手：按记录点（t 递增、d 不减）插值 */

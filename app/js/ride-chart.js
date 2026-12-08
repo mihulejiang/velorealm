@@ -3,7 +3,7 @@
 import { powerZone } from './ride.js';
 
 const LANES = [
-  { key: 'power', label: '功率', unit: 'W', color: '#5dcaa5', smooth: 10 },
+  { key: 'power', label: '功率', unit: 'W', color: '#5b9bff', smooth: 10 },
   { key: 'hr', label: '心率', unit: 'bpm', color: '#e24b4a', smooth: 3 },
   { key: 'speed', label: '速度', unit: 'km/h', color: '#378add', smooth: 3, scale: 3.6 },
 ];
@@ -135,7 +135,7 @@ export function drawPowerCurve(canvas, curve, ftp) {
       c.strokeStyle = 'rgba(255,255,255,.45)'; c.setLineDash([3, 3]);
       c.beginPath(); c.moveTo(pad.l, Math.round(Y(ftp)) + 0.5); c.lineTo(W - pad.r, Math.round(Y(ftp)) + 0.5); c.stroke(); c.setLineDash([]);
     }
-    c.strokeStyle = '#5dcaa5'; c.lineWidth = 2; c.beginPath();
+    c.strokeStyle = '#5b9bff'; c.lineWidth = 2; c.beginPath();
     pts.forEach((p, i) => (i ? c.lineTo(X(p.sec), Y(p.watts)) : c.moveTo(X(p.sec), Y(p.watts))));
     c.stroke();
     c.fillStyle = 'rgba(35,35,32,.82)'; c.fillRect(pad.l, pad.t, 92, 16);

@@ -1,14 +1,26 @@
 // VeloRealm desktop shell: serves the web app (app/ and routes/) through app://velorealm and shows it in a native
 // window. There is no backend; rides, history and settings stay in the window's IndexedDB / localStorage.
-const { app, BrowserWindow, Menu, dialog, ipcMain, net, protocol, session, shell } = require('electron')
+const { app, BrowserWindow, Menu, dialog, ipcMain, net, powerSaveBlocker, protocol, session, shell } = require('electron')
+const crypto = require('node:crypto')
+const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { SCHEME, ORIGIN, START_URL, resolveAppFile } = require('./static')
+const {
+  RELEASES_API,
+  compareVersions,
+  getVeloTraceInstancePath,
+  parseVeloTraceInstance,
+  sanitizeDeepLink,
+} = require('./helpers')
 
 const isMac = process.platform === 'darwin'
+const isZh = () => String(app.getLocale() || '').toLowerCase().startsWith('zh')
 // Permissions the web app needs: screen wake lock during a ride and clipboard write for AI/workout copy.
 // Everything else is denied. Web Bluetooth uses select-bluetooth-device below.
 const ALLOWED_PERMISSIONS = new Set(['screen-wake-lock', 'clipboard-sanitized-write'])
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 
 // app:// must be a standard, secure scheme: Web Bluetooth and the wake lock need a secure context, and ES modules,
 // fetch() and IndexedDB need a real origin.
@@ -17,6 +29,242 @@ protocol.registerSchemesAsPrivileged([
 ])
 
 let win = null
+let winLoaded = false
+let rideActive = false
+let allowCloseOnce = false
+let allowQuitOnce = false
+let confirmingLeave = false
+let powerBlockerId = null
+let pendingDeepLink = null
+
+function setPowerSaveBlocker(active) {
+  if (active) {
+    if (powerBlockerId == null || !powerSaveBlocker.isStarted(powerBlockerId)) {
+      powerBlockerId = powerSaveBlocker.start('prevent-display-sleep')
+    }
+  } else if (powerBlockerId != null) {
+    if (powerSaveBlocker.isStarted(powerBlockerId)) powerSaveBlocker.stop(powerBlockerId)
+    powerBlockerId = null
+  }
+}
+
+function dispatchDeepLink(rawUrl) {
+  const clean = sanitizeDeepLink(rawUrl)
+  if (!clean) return
+  if (win && !win.isDestroyed() && winLoaded) {
+    showWindow()
+    win.webContents.send('desktop:deep-link', clean)
+  } else {
+    pendingDeepLink = clean
+    if (app.isReady()) showWindow()
+  }
+}
+
+// ---------- Local VeloTrace bridge (read-only discovery, loopback-only upload) ----------
+function isPidAlive(pid) {
+  if (!pid) return true
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return err && err.code === 'EPERM'
+  }
+}
+
+async function detectVeloTrace() {
+  const filePath = getVeloTraceInstancePath(process.platform, process.env, os.homedir())
+  let raw
+  try {
+    raw = await fs.promises.readFile(filePath, 'utf8')
+  } catch {
+    return { running: false, url: null }
+  }
+  const info = parseVeloTraceInstance(raw)
+  if (!info || !isPidAlive(info.pid)) return { running: false, url: null }
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(), 1500)
+  try {
+    if (info.healthUrl) {
+      const resp = await net.fetch(info.healthUrl, {
+        headers: { Accept: 'application/json' },
+        redirect: 'manual',
+        credentials: 'omit',
+        signal: ac.signal,
+      })
+      if (resp.status === 200) {
+        const body = await resp.json().catch(() => null)
+        if (body && body.app === 'velotrace') return { running: true, url: info.url }
+      }
+      return { running: false, url: null }
+    }
+    const resp = await net.fetch(`${info.url}/api/v1/health`, {
+      headers: { Accept: 'application/json' },
+      redirect: 'manual',
+      credentials: 'omit',
+      signal: ac.signal,
+    })
+    if (resp.status === 200) return { running: true, url: info.url }
+  } catch {
+    // VeloTrace process not listening or timed out
+  } finally {
+    clearTimeout(timer)
+  }
+  return { running: false, url: null }
+}
+
+async function uploadFitToVeloTrace(filename, rawBytes) {
+  if (typeof filename !== 'string' || !filename.toLowerCase().endsWith('.fit')) {
+    return { ok: false, error: '仅支持上传 .fit 活动文件' }
+  }
+  const bytes = rawBytes instanceof Uint8Array ? rawBytes : Uint8Array.from(rawBytes || [])
+  if (!bytes.byteLength || bytes.byteLength > MAX_UPLOAD_BYTES) {
+    return { ok: false, error: 'FIT 文件大小超出允许范围' }
+  }
+  const status = await detectVeloTrace()
+  if (!status.running || !status.url) {
+    return { ok: false, error: '未检测到运行中的本机 VeloTrace' }
+  }
+
+  // Step 1: 在本机桌面版 VeloTrace（DESKTOP_MODE）下通过 local-sign-in 获取短期访问令牌
+  let accessToken = null
+  const authAc = new AbortController()
+  const authTimer = setTimeout(() => authAc.abort(), 5000)
+  try {
+    const authResp = await net.fetch(`${status.url}/api/v1/auth/local-sign-in`, {
+      method: 'POST',
+      headers: { Accept: 'application/json' },
+      redirect: 'manual',
+      credentials: 'omit',
+      signal: authAc.signal,
+    })
+    if (authResp.status === 404) {
+      return { ok: false, error: '当前本机 VeloTrace 未开启桌面免登录模式，请先导出 FIT 后在 VeloTrace 网页中手动导入' }
+    }
+    if (!authResp.ok) {
+      return { ok: false, error: `本机 VeloTrace 本地鉴权失败（HTTP ${authResp.status}），可导出 FIT 手动导入` }
+    }
+    const authData = await authResp.json().catch(() => null)
+    if (authData?.next_step === 'tokens' && typeof authData.access_token === 'string' && authData.access_token) {
+      accessToken = authData.access_token
+    } else {
+      return { ok: false, error: '请先在 VeloTrace 中完成账号初始化或登录后再同步，也可导出 FIT 手动导入' }
+    }
+  } catch (err) {
+    return { ok: false, error: `连接 VeloTrace 鉴权失败：${err.message}` }
+  } finally {
+    clearTimeout(authTimer)
+  }
+
+  // Step 2: 携带 Bearer token 与 Idempotency-Key 上传到 /api/v1/activities/upload（202 Accepted / 2xx 均视为成功入队）
+  const safeName = path.basename(filename).replace(/[^\w.-]/g, '_')
+  const idemKey = `velorealm-${crypto.createHash('sha256').update(bytes).digest('hex').slice(0, 32)}`
+  const form = new FormData()
+  form.append('file', new Blob([bytes], { type: 'application/vnd.ant.fit' }), safeName)
+  const upAc = new AbortController()
+  const upTimer = setTimeout(() => upAc.abort(), 10000)
+  try {
+    const resp = await net.fetch(`${status.url}/api/v1/activities/upload`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Idempotency-Key': idemKey,
+        Accept: 'application/json',
+      },
+      body: form,
+      redirect: 'manual',
+      credentials: 'omit',
+      signal: upAc.signal,
+    })
+    if (resp.status === 202 || (resp.status >= 200 && resp.status < 300)) {
+      return { ok: true, queued: resp.status === 202, url: status.url }
+    }
+    return { ok: false, error: `VeloTrace 上传返回 HTTP ${resp.status}，可导出 FIT 后手动导入` }
+  } catch (err) {
+    return { ok: false, error: `上传到 VeloTrace 失败：${err.message}` }
+  } finally {
+    clearTimeout(upTimer)
+  }
+}
+
+// ---------- Update check ----------
+async function checkForUpdates() {
+  const zh = isZh()
+  const current = app.getVersion()
+  const show = (opts) => (win && !win.isDestroyed() ? dialog.showMessageBox(win, opts) : dialog.showMessageBox(opts))
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(), 8000)
+  try {
+    const resp = await net.fetch(RELEASES_API, {
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': `VeloRealm/${current}`,
+      },
+      signal: ac.signal,
+    })
+    if (resp.status === 404) {
+      await show({
+        type: 'info',
+        title: zh ? '检查更新' : 'Check for Updates',
+        message: zh ? `当前版本 v${current}` : `Current version v${current}`,
+        detail: zh ? 'GitHub 仓库暂未发布正式 Release。' : 'No published GitHub release is available yet.',
+      })
+      return
+    }
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+    const data = await resp.json()
+    const latest = String(data.tag_name || '').trim()
+    const releaseUrl = typeof data.html_url === 'string' && data.html_url.startsWith('https://') ? data.html_url : null
+    if (latest && compareVersions(latest, current) > 0) {
+      const { response } = await show({
+        type: 'info',
+        title: zh ? '发现新版本' : 'Update Available',
+        message: zh ? `VeloRealm ${latest} 已发布（当前 v${current}）` : `VeloRealm ${latest} is available (current v${current})`,
+        detail: zh ? '点击“前往下载”在浏览器中打开发布页。' : 'Open the GitHub release page to download the update.',
+        buttons: zh ? ['前往下载', '稍后再说'] : ['Open Download Page', 'Later'],
+        defaultId: 0,
+        cancelId: 1,
+      })
+      if (response === 0 && releaseUrl) shell.openExternal(releaseUrl)
+    } else {
+      await show({
+        type: 'info',
+        title: zh ? '检查更新' : 'Check for Updates',
+        message: zh ? `当前已是最新版本（v${current}）` : `You are up to date (v${current})`,
+      })
+    }
+  } catch (err) {
+    await show({
+      type: 'warning',
+      title: zh ? '检查更新失败' : 'Update Check Failed',
+      message: zh ? '无法连接 GitHub 获取最新版本信息' : 'Unable to reach GitHub Releases',
+      detail: err?.name === 'AbortError' ? (zh ? '请求超时，请检查网络连接。' : 'Request timed out.') : String(err?.message || err),
+    })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function confirmLeaveActiveRide(actionZh, actionEn) {
+  if (confirmingLeave || !win || win.isDestroyed()) return false
+  confirmingLeave = true
+  try {
+    const zh = isZh()
+    const action = zh ? actionZh : actionEn
+    const { response } = await dialog.showMessageBox(win, {
+      type: 'warning',
+      buttons: zh ? ['继续骑行', action] : ['Keep Riding', action],
+      defaultId: 0,
+      cancelId: 0,
+      message: zh ? '当前正在骑行中' : 'A ride is currently in progress',
+      detail: zh
+        ? `${action}将中断当前未结束的骑行（进度会自动存档，重新打开后可恢复）。`
+        : `${action} will interrupt the active ride (progress is auto-saved and can be restored on reopen).`,
+    })
+    return response === 1
+  } finally {
+    confirmingLeave = false
+  }
+}
 
 // Packaged: the web app copied to Resources/velorealm by build.py. Unpacked: the repository checkout.
 const contentRoot = () =>
@@ -96,6 +344,37 @@ ipcMain.on('bluetooth-chooser:select', (event, deviceId) => {
   closeChooser(known ? deviceId : '')
 })
 
+ipcMain.handle('desktop:power-save', (event, active) => {
+  if (!win || event.sender !== win.webContents) return false
+  setPowerSaveBlocker(!!active)
+  return powerBlockerId !== null
+})
+
+ipcMain.on('desktop:ride-active', (event, active) => {
+  if (!win || event.sender !== win.webContents) return
+  rideActive = !!active
+})
+
+ipcMain.handle('desktop:velotrace-status', (event) => {
+  if (!win || event.sender !== win.webContents) return { running: false, url: null }
+  return detectVeloTrace()
+})
+
+ipcMain.handle('desktop:velotrace-upload', (event, payload) => {
+  if (!win || event.sender !== win.webContents) return { ok: false, error: '未授权请求' }
+  return uploadFitToVeloTrace(payload?.filename, payload?.bytes)
+})
+
+ipcMain.handle('desktop:velotrace-open', async (event) => {
+  if (!win || event.sender !== win.webContents) return false
+  const status = await detectVeloTrace()
+  if (status.running && status.url) {
+    await shell.openExternal(status.url)
+    return true
+  }
+  return false
+})
+
 // Pairing prompts (Windows and Linux; macOS pairs through the system). Trainers and heart-rate straps normally need
 // none; PIN entry is not supported and is declined.
 function handlePairing(details, callback) {
@@ -118,6 +397,9 @@ function handlePairing(details, callback) {
 
 // ---------- Window ----------
 function createWindow() {
+  winLoaded = false
+  rideActive = false
+  allowCloseOnce = false
   win = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -132,6 +414,7 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      preload: path.join(__dirname, 'preload.js'),
       // A ride must keep running when the window is covered or minimized: physics and trainer grade commands run on
       // a 100 ms timer that Chromium would otherwise throttle to once a second (once a minute after 5 minutes), and
       // a hidden page cannot hold the screen wake lock.
@@ -139,8 +422,37 @@ function createWindow() {
     },
   })
   win.once('ready-to-show', () => win.show())
+  win.on('close', (event) => {
+    if (rideActive && !allowCloseOnce && !allowQuitOnce) {
+      event.preventDefault()
+      confirmLeaveActiveRide('关闭窗口', 'Close Window').then((ok) => {
+        if (ok && win && !win.isDestroyed()) {
+          allowCloseOnce = true
+          win.close()
+        }
+      })
+    }
+  })
   win.on('closed', () => {
+    setPowerSaveBlocker(false)
+    rideActive = false
+    winLoaded = false
+    allowCloseOnce = false
     win = null
+  })
+  win.webContents.on('did-finish-load', () => {
+    setPowerSaveBlocker(false)
+    winLoaded = true
+    rideActive = false
+    if (pendingDeepLink) {
+      const url = pendingDeepLink
+      pendingDeepLink = null
+      win.webContents.send('desktop:deep-link', url)
+    }
+  })
+  win.webContents.on('render-process-gone', () => {
+    setPowerSaveBlocker(false)
+    rideActive = false
   })
   // Only the app origin loads in the window; map attributions and other links open in the system browser.
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -169,31 +481,136 @@ function showWindow() {
   win.focus()
 }
 
+async function guardedReload(ignoreCache = false) {
+  if (!win || win.isDestroyed()) return
+  if (rideActive) {
+    const ok = await confirmLeaveActiveRide('重新加载', 'Reload')
+    if (!ok) return
+  }
+  setPowerSaveBlocker(false)
+  rideActive = false
+  if (ignoreCache) win.webContents.reloadIgnoringCache()
+  else win.webContents.reload()
+}
+
+function openDataFolder() {
+  shell.openPath(app.getPath('userData'))
+}
+
 function buildMenu() {
-  const view = [{ role: 'reload' }, { role: 'forceReload' }]
-  if (!app.isPackaged) view.push({ role: 'toggleDevTools' })
-  view.push({ type: 'separator' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' })
-  view.push({ type: 'separator' }, { role: 'togglefullscreen' })
-  const template = [
-    { label: 'File', submenu: [{ role: isMac ? 'close' : 'quit' }] },
-    { role: 'editMenu' },
-    { label: 'View', submenu: view },
-    { role: 'windowMenu' },
+  const zh = isZh()
+  const t = (cn, en) => (zh ? cn : en)
+  const view = [
+    { label: t('重新加载', 'Reload'), accelerator: 'CmdOrCtrl+R', click: () => guardedReload(false) },
+    { label: t('强制重新加载', 'Force Reload'), accelerator: 'CmdOrCtrl+Shift+R', click: () => guardedReload(true) },
   ]
-  if (isMac) template.unshift({ role: 'appMenu' })
+  if (!app.isPackaged) view.push({ label: t('开发者工具', 'Toggle Developer Tools'), role: 'toggleDevTools' })
+  view.push(
+    { type: 'separator' },
+    { label: t('实际大小', 'Actual Size'), role: 'resetZoom' },
+    { label: t('放大', 'Zoom In'), role: 'zoomIn' },
+    { label: t('缩小', 'Zoom Out'), role: 'zoomOut' },
+    { type: 'separator' },
+    { label: t('切换全屏', 'Toggle Full Screen'), role: 'togglefullscreen' },
+  )
+  const fileSubmenu = [
+    { label: t('打开数据目录', 'Open Data Folder'), click: openDataFolder },
+  ]
+  if (!isMac) fileSubmenu.push({ label: t('检查更新…', 'Check for Updates…'), click: checkForUpdates })
+  fileSubmenu.push({ type: 'separator' }, { label: isMac ? t('关闭窗口', 'Close Window') : t('退出', 'Quit'), role: isMac ? 'close' : 'quit' })
+
+  const template = [
+    { label: t('文件', 'File'), submenu: fileSubmenu },
+    {
+      label: t('编辑', 'Edit'),
+      submenu: [
+        { label: t('撤销', 'Undo'), role: 'undo' },
+        { label: t('重做', 'Redo'), role: 'redo' },
+        { type: 'separator' },
+        { label: t('剪切', 'Cut'), role: 'cut' },
+        { label: t('复制', 'Copy'), role: 'copy' },
+        { label: t('粘贴', 'Paste'), role: 'paste' },
+        { label: t('全选', 'Select All'), role: 'selectAll' },
+      ],
+    },
+    { label: t('视图', 'View'), submenu: view },
+    {
+      label: t('窗口', 'Window'),
+      submenu: [
+        { label: t('最小化', 'Minimize'), role: 'minimize' },
+        { label: t('缩放', 'Zoom'), role: 'zoom' },
+        ...(isMac ? [{ type: 'separator' }, { label: t('前置全部窗口', 'Bring All to Front'), role: 'front' }] : []),
+      ],
+    },
+  ]
+  if (isMac) {
+    template.unshift({
+      label: app.name,
+      submenu: [
+        { label: t('关于 VeloRealm', 'About VeloRealm'), role: 'about' },
+        { label: t('检查更新…', 'Check for Updates…'), click: checkForUpdates },
+        { type: 'separator' },
+        { label: t('打开数据目录', 'Open Data Folder'), click: openDataFolder },
+        { type: 'separator' },
+        { label: t('服务', 'Services'), role: 'services' },
+        { type: 'separator' },
+        { label: t('隐藏 VeloRealm', 'Hide VeloRealm'), role: 'hide' },
+        { label: t('隐藏其他', 'Hide Others'), role: 'hideOthers' },
+        { label: t('显示全部', 'Show All'), role: 'unhide' },
+        { type: 'separator' },
+        { label: t('退出 VeloRealm', 'Quit VeloRealm'), role: 'quit' },
+      ],
+    })
+  }
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
 }
 
 if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
-  app.on('second-instance', showWindow)
+  const initialDeep = process.argv.find((arg) => typeof arg === 'string' && arg.startsWith('velorealm://'))
+  if (initialDeep) pendingDeepLink = sanitizeDeepLink(initialDeep)
+
+  app.on('open-url', (event, url) => {
+    event.preventDefault()
+    dispatchDeepLink(url)
+  })
+  app.on('second-instance', (_event, argv) => {
+    showWindow()
+    const deep = (argv || []).find((arg) => typeof arg === 'string' && arg.startsWith('velorealm://'))
+    if (deep) dispatchDeepLink(deep)
+  })
   // macOS keeps the app running without windows; the Dock icon reopens the window.
   app.on('activate', showWindow)
+  app.on('before-quit', (event) => {
+    if (rideActive && !allowQuitOnce && win && !win.isDestroyed()) {
+      event.preventDefault()
+      confirmLeaveActiveRide('退出 VeloRealm', 'Quit VeloRealm').then((ok) => {
+        if (ok) {
+          allowQuitOnce = true
+          allowCloseOnce = true
+          setPowerSaveBlocker(false)
+          app.quit()
+        }
+      })
+      return
+    }
+    setPowerSaveBlocker(false)
+  })
   app.on('window-all-closed', () => {
+    setPowerSaveBlocker(false)
     if (!isMac) app.quit()
   })
   app.whenReady().then(() => {
+    try {
+      if (process.defaultApp && process.argv.length >= 2) {
+        app.setAsDefaultProtocolClient('velorealm', process.execPath, [path.resolve(process.argv[1])])
+      } else {
+        app.setAsDefaultProtocolClient('velorealm')
+      }
+    } catch {
+      // Non-fatal in unpacked or restricted environments
+    }
     serveApp()
     session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
       callback(ALLOWED_PERMISSIONS.has(permission))

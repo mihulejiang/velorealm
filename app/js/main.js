@@ -1,20 +1,20 @@
 import { FtmsTrainer, HeartRateMonitor, SimulatedTrainer, bluetoothAvailable } from './devices.js';
-import { Route, Ride, PowerSmoother, trainerGrade, powerZone, isLoopRoute, repeatRouteJson, POWER_ZONES } from './ride.js';
+import { Route, Ride, PowerSmoother, trainerGrade, powerZone, isLoopRoute, repeatRouteJson, aheadGrades, shouldSuspendErg, POWER_ZONES } from './ride.js';
 import { rideStats, BEST_WINDOWS } from './stats.js';
 import { drawRideChart, drawPowerCurve } from './ride-chart.js';
 import { RideMap, BASEMAPS, gradeColor } from './map3d.js';
 import { Profile } from './profile.js';
 import { icon } from './icons.js';
 import { saveRide, loadRide, clearRide, putHistory, listHistory, historyForRoute, deleteHistory, putRoute, listRoutes, deleteRoute,
-  listWorkouts, putWorkout, deleteWorkout, listPlans, putPlan, deletePlan, exportBackup, importBackup } from './store.js';
+  listWorkouts, putWorkout, deleteWorkout, listPlans, putPlan, deletePlan, exportBackup, importBackup, validateBackup } from './store.js';
 import { buildRouteFromGpx, terrariumSampler } from './route-build.js';
 import { BUILTIN_WORKOUTS, findWorkout, timeline, workoutAt, stepWatts, stepPctRange } from './workout.js';
 import { analyzeRide, compliance } from './analysis.js';
 import { HR_ZONES, hrZoneBpm, isoDate, setFtpOn } from './athlete.js';
 import { buildAiContext } from './ai-export.js';
-import { pendingPlanFor, addDays } from './plan.js';
+import { pendingPlanFor, addDays, clearRideLoadCache } from './plan.js';
 import { initTraining } from './training-ui.js';
-import { historyRecord, bests, Ghost } from './history.js';
+import { historyRecord, bests, recordRouteElapsed, Ghost } from './history.js';
 import { rideToFit } from './fit.js';
 import { unlockAudio, beepCountdown, beepStepChange, beepFinish } from './audio.js';
 
@@ -31,18 +31,29 @@ const fmtTime = (s) => {
   return (h ? `${h}:${String(m).padStart(2, '0')}` : `${m}`) + `:${String(x).padStart(2, '0')}`;
 };
 
+function loadStoredSettings() {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
 const settings = { difficulty: 50, descent: 100, riderKg: 70, bikeKg: 8, ftp: 200, autoPause: true, ghost: true, powerSmooth: true, audio: true,
   laps: {}, workout: '', routeId: null, basemap: 'satellite', terrain: true, camera: 'chase',
   ftpHistory: [], lthr: null, maxHr: null, restHr: null, wPrimeKj: null,
-  ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') };
-const saveSettings = () => localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  ...loadStoredSettings() };
+const saveSettings = () => { try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* 忽略私密模式/配额异常 */ } };
 
 const state = {
   route: null, ride: null, trainer: null, hr: null, paused: false,
-  lastDataAt: 0, lastSent: null, lastSentAt: 0, sending: false, cumGain: [],
+  lastDataAt: 0, timedOut: false, sawCadence: false, zeroCadenceSince: 0, ergPaused: false,
+  lastSent: null, lastAttemptKey: null, lastSentAt: 0, sending: false, cumGain: [],
   lastPhysicsAt: performance.now(), startShown: false, finishShown: false,
   routeList: [], pendingSnap: null,
-  pb: { best: null, seg: {} }, ghost: null, viewRec: null, finishView: null,
+  pb: { best: null, bestTime: null, seg: {} }, ghost: null, viewRec: null, finishView: null,
   wk: null, // 进行中的训练：{ workout, tl, startAt（开始时的骑行用时）, index, done, scale（强度系数）, adjust（各步增减秒数）, mode: erg|sim, rev }
   library: [...BUILTIN_WORKOUTS], // 课表库：内置 + 用户课表
   todayPlan: null, finishRec: null,
@@ -52,6 +63,7 @@ const state = {
   guideDismissed: false,
   lastHudAt: 0,
   lastCountdown: null,
+  lastFinishBeepAt: 0,
   routeLoopNotified: false,
   stepStats: { index: -1, sum: 0, n: 0 },
 };
@@ -169,22 +181,76 @@ function syncControls() {
   $('btnFinish').disabled = !riding;
   $('btnReset').disabled = !started;
   $('btnExport').disabled = !(ride?.samples?.length > 0);
+  window.velorealmDesktop?.setRideActive?.(riding);
 }
 
-// ---------- 对话框 ----------
-function showDialog(html, { wide = false, kind = null } = {}) {
+// ---------- 对话框与非阻塞确认框 ----------
+let dialogRaf = 0;
+function showDialog(html, { wide = false, kind = null, modal = null } = {}) {
+  cancelAnimationFrame(dialogRaf);
+  dialogRaf = 0;
   const ov = $('overlay');
+  const dlg = $('dialog');
   if (!html) {
     state.dialogKind = null;
-    ov.classList.remove('show');
+    ov.classList.remove('show', 'modal');
+    dlg.removeAttribute('aria-modal');
     updateReadyBanner();
     return;
   }
+  const isModal = modal ?? (kind !== 'welcome' && kind !== 'ready');
   state.dialogKind = kind;
-  $('dialog').classList.toggle('wide', wide);
-  $('dialog').innerHTML = html;
-  hydrateIcons($('dialog'));
-  requestAnimationFrame(() => { ov.classList.add('show'); updateReadyBanner(); });
+  dlg.classList.toggle('wide', wide);
+  dlg.innerHTML = html;
+  if (isModal) dlg.setAttribute('aria-modal', 'true');
+  else dlg.removeAttribute('aria-modal');
+  hydrateIcons(dlg);
+  dialogRaf = requestAnimationFrame(() => {
+    dialogRaf = 0;
+    ov.classList.toggle('modal', isModal);
+    ov.classList.add('show');
+    if (isModal) dlg.focus({ preventScroll: true });
+    updateReadyBanner();
+  });
+}
+
+$('overlay').addEventListener('click', (e) => {
+  if (e.target !== $('overlay') || !$('overlay').classList.contains('modal')) return;
+  if (state.dialogKind === 'confirm-finish' || state.dialogKind === 'record') restoreDialog();
+});
+
+let confirmQueue = Promise.resolve(false);
+/** 非阻塞自定义模态确认框（基于原生 <dialog>.showModal()，不阻塞 100 ms 物理与 BLE 心跳） */
+function confirmDialog({ title, body = '', okText = '确定', cancelText = '取消', danger = false, iconName = null }) {
+  const run = () => new Promise((resolve) => {
+    const dlg = $('confirmModal');
+    const ic = iconName || (danger ? 'trash' : 'flag');
+    if (dlg.open) dlg.close();
+    dlg.returnValue = '';
+    dlg.innerHTML = `
+      <div class="dialog-ic${danger ? ' danger' : ''}"><span data-icon="${escapeHtml(ic)}" data-size="20"></span></div>
+      <h2 id="confirmTitle">${escapeHtml(title)}</h2>
+      ${body ? `<p id="confirmBody">${escapeHtml(body)}</p>` : '<p id="confirmBody" hidden></p>'}
+      <form method="dialog" class="actions">
+        <button class="btn" value="cancel"${danger ? ' autofocus' : ''}>${escapeHtml(cancelText)}</button>
+        <button class="btn ${danger ? 'danger' : 'primary'}" value="ok"${danger ? '' : ' autofocus'}>${escapeHtml(okText)}</button>
+      </form>`;
+    hydrateIcons(dlg);
+    const onClose = () => {
+      const ok = dlg.returnValue === 'ok';
+      dlg.returnValue = '';
+      resolve(ok);
+    };
+    dlg.addEventListener('close', onClose, { once: true });
+    try {
+      dlg.showModal();
+    } catch {
+      dlg.removeEventListener('close', onClose);
+      resolve(false);
+    }
+  });
+  confirmQueue = confirmQueue.then(run, run);
+  return confirmQueue;
 }
 
 function welcomeDialog() {
@@ -237,19 +303,23 @@ function planLine() {
   return `<br><span class="plan-line"><span data-icon="dumbbell" data-size="12"></span>${label}${escapeHtml(wk.workout.name)} · ${fmtTime(wk.tl.total)}</span>`;
 }
 $('dialog').addEventListener('click', (e) => {
-  const act = e.target.closest('[data-act]')?.dataset.act;
+  const trigger = e.target.closest('[data-act]');
+  const act = trigger?.dataset.act;
   if (!act) return;
   unlockAudio();
   if (act === 'trainer') $('btnTrainer').click();
   else if (act === 'sim') $('btnSim').click();
   else if (act === 'dismiss') { state.guideDismissed = true; showDialog(null); }
   else if (act === 'open-training') { state.guideDismissed = true; showDialog(null); training.open('library'); }
+  else if (act === 'ask-finish') { confirmFinishDialog(); }
   else if (act === 'do-finish') {
     showDialog(null);
     if (state.ride?.finishNow()) { state.finishShown = true; onFinish({ early: !state.ride.routeCompleted }); }
   }
   else if (act === 'export') exportRide('fit');
   else if (act === 'export-tcx') exportRide('tcx');
+  else if (act === 'vt-upload' && state.finishRec) uploadToVeloTrace(recordAsRide(state.finishRec), state.finishRec.routeId, { ftp: state.finishRec.ftp, workout: state.finishRec.workout }, trigger);
+  else if (act === 'rec-vt-upload' && state.viewRec) uploadToVeloTrace(recordAsRide(state.viewRec), state.viewRec.routeId, { ftp: state.viewRec.ftp, workout: state.viewRec.workout }, trigger);
   else if (act === 'again') resetRide();
   else if (act === 'resume') resumeSaved();
   else if (act === 'discard') discardSaved();
@@ -262,10 +332,12 @@ $('dialog').addEventListener('click', (e) => {
 
 // ---------- 骑行统计与曲线（完成页、历史详情共用） ----------
 const fmtW = (w) => (w == null ? '--' : String(Math.round(w)));
+const safeFtp = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= 2000 ? Math.round(v) : Math.round(settings.ftp));
 const WIN_LABEL = { 5: '5 秒', 60: '1 分钟', 300: '5 分钟', 1200: '20 分钟' };
 /** 运动员参数快照（随骑行记录保存，分析按当时的参数） */
 const athleteSnapshot = () => ({ riderKg: settings.riderKg, lthr: settings.lthr, maxHr: settings.maxHr, restHr: settings.restHr, wPrimeKj: settings.wPrimeKj });
 function detailHtml(samples, ftp, { workout = null, athlete = null } = {}) {
+  ftp = safeFtp(ftp);
   const st = rideStats(samples, ftp);
   const an = analyzeRide(samples, { ...athleteSnapshot(), ...(athlete || {}), ftp });
   const cell = (label, value, unit = '') => `<div><span class="eyebrow">${label}</span><b>${value}${unit && value !== '--' ? `<em>${unit}</em>` : ''}</b></div>`;
@@ -295,7 +367,8 @@ function hrZonesHtml(an) {
   if (!an.hrZones) return '';
   const tot = an.hrZones.reduce((a, b) => a + b, 0) || 1;
   const zs = HR_ZONES.map((z, i) => ({ ...z, sec: an.hrZones[i] })).filter((z) => z.sec > 0);
-  return `<div class="zone-dist" title="心率区间（按 ${an.hrBasis.label} ${an.hrBasis.ref} bpm，边界 ${hrZoneBpm(an.hrBasis).join(' / ')}）">
+  const refBpm = Math.round(Number(an.hrBasis.ref) || 0);
+  return `<div class="zone-dist" title="心率区间（按 ${escapeHtml(an.hrBasis.label)} ${refBpm} bpm，边界 ${hrZoneBpm(an.hrBasis).join(' / ')}）">
       <div class="zone-bar">${zs.map((z) => `<i style="flex:${z.sec};background:${z.color}" title="心率 Z${z.z} ${z.name} ${fmtTime(z.sec)}"></i>`).join('')}</div>
       <div class="zone-legend"><span class="eyebrow">心率</span>${zs.map((z) => `<span><i style="background:${z.color}"></i>Z${z.z} ${fmtTime(z.sec)} · ${Math.round((z.sec / tot) * 100)}%</span>`).join('')}</div>
     </div>`;
@@ -303,14 +376,22 @@ function hrZonesHtml(an) {
 /** 课表逐步完成情况 */
 function complianceHtml(samples, workout) {
   const rows = compliance(samples, workout.steps);
-  const fmtT = (t) => (!t ? '自由骑' : t[0] === t[1] ? `${t[0]}` : `${t[0]}–${t[1]}`);
+  const fmtT = (t) => {
+    if (!Array.isArray(t) || t.length < 2) return '自由骑';
+    const a = Number(t[0]), b = Number(t[1]);
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return escapeHtml(String(t[0] ?? ''));
+    const ra = Math.round(a), rb = Math.round(b);
+    return ra === rb ? `${ra}` : `${ra}–${rb}`;
+  };
   const cls = (r) => (r == null ? '' : r < 0.95 ? 'under' : r > 1.05 ? 'over' : 'ok');
-  return `<div class="comp"><div class="comp-head"><span class="eyebrow"><span data-icon="dumbbell" data-size="12"></span>${escapeHtml(workout.name)}${workout.scale && workout.scale !== 1 ? ` · 强度 ${Math.round(workout.scale * 100)}%` : ''}</span><span class="eyebrow">完成率 = 实际均功 / 目标均功</span></div>
+  const scaleTxt = Number.isFinite(workout.scale) && workout.scale !== 1 ? ` · 强度 ${Math.round(workout.scale * 100)}%` : '';
+  return `<div class="comp"><div class="comp-head"><span class="eyebrow"><span data-icon="dumbbell" data-size="12"></span>${escapeHtml(workout.name)}${scaleTxt}</span><span class="eyebrow">完成率 = 实际均功 / 目标均功</span></div>
     <table><thead><tr><th>步骤</th><th>时长</th><th>目标 W</th><th>实际 W</th><th>完成率</th><th>心率</th><th>踏频</th></tr></thead><tbody>
     ${rows.map((r) => `<tr class="${r.sec ? '' : 'skipped'}"><td>${r.index + 1}. ${escapeHtml(r.label)}</td><td>${fmtTime(r.sec)}<small>/${fmtTime(r.plannedSec)}</small></td><td>${fmtT(r.target)}</td><td>${fmtW(r.power)}</td><td class="${cls(r.ratio)}">${r.ratio == null ? '--' : `${Math.round(r.ratio * 100)}%`}</td><td>${fmtW(r.hr)}</td><td>${fmtW(r.cadence)}</td></tr>`).join('')}
     </tbody></table></div>`;
 }
 function showDetailDialog(html, samples, ftp, extra = {}) {
+  ftp = safeFtp(ftp);
   showDialog(html, { wide: true, kind: extra.kind || 'detail' });
   const an = analyzeRide(samples, { ...athleteSnapshot(), ...(extra.athlete || {}), ftp });
   drawRideChart($('rideChart'), samples, ftp, { wbal: an.wbal });
@@ -318,24 +399,26 @@ function showDetailDialog(html, samples, ftp, extra = {}) {
 }
 function showRecord(rec) {
   state.viewRec = rec;
-  const ftp = rec.ftp || settings.ftp;
-  showDetailDialog(`<button class="icon-btn dialog-close" data-act="close" title="关闭"><span data-icon="x"></span></button>
-    <h2>${escapeHtml(rec.routeName)}</h2><p>${new Date(rec.startWall).toLocaleString()}${rec.ftp ? '' : `<br><small>这条记录没有保存当时的 FTP，按当前 ${ftp} W 计算</small>`}</p>
+  const hasSavedFtp = typeof rec.ftp === 'number' && Number.isFinite(rec.ftp) && rec.ftp > 0 && rec.ftp <= 2000;
+  const ftp = safeFtp(rec.ftp);
+  showDetailDialog(`<button class="icon-btn dialog-close" data-act="close" title="关闭" aria-label="关闭"><span data-icon="x"></span></button>
+    <h2>${escapeHtml(rec.routeName)}</h2><p>${escapeHtml(new Date(rec.startWall).toLocaleString())}${hasSavedFtp ? '' : `<br><small>这条记录没有保存当时的 FTP，按当前 ${ftp} W 计算</small>`}</p>
     <div class="stats">
       <div><span class="eyebrow">用时</span><b>${fmtTime(rec.elapsed)}</b></div>
       <div><span class="eyebrow">均功</span><b>${Math.round(rec.avgPower || 0)}<em>W</em></b></div>
       <div><span class="eyebrow">距离</span><b>${(rec.dist / 1000).toFixed(2)}<em>km</em></b></div>
     </div>
     ${detailHtml(rec.samples, ftp, { workout: rec.workout, athlete: rec.athlete })}
-    <div class="actions"><button class="btn" data-act="rec-ai" title="整理成 Markdown，复制后粘贴给你的 AI 助手"><span data-icon="copy"></span>复制给 AI</button><button class="btn primary" data-act="rec-fit"><span data-icon="download"></span>导出 FIT</button><button class="btn" data-act="rec-tcx">TCX</button><button class="btn" data-act="close"><span data-icon="x"></span>关闭</button></div>`, rec.samples, ftp, { athlete: rec.athlete, kind: 'record' });
+    <div class="actions"><button class="btn" data-act="rec-vt-upload" id="btnRecVtUpload" hidden title="把这条记录以 FIT 上传到本机运行中的 VeloTrace"><span data-icon="upload"></span>同步到 VeloTrace</button><button class="btn" data-act="rec-ai" title="整理成 Markdown，复制后粘贴给你的 AI 助手"><span data-icon="copy"></span>复制给 AI</button><button class="btn primary" data-act="rec-fit"><span data-icon="download"></span>导出 FIT</button><button class="btn" data-act="rec-tcx">TCX</button><button class="btn" data-act="close"><span data-icon="x"></span>关闭</button></div>`, rec.samples, ftp, { athlete: rec.athlete, kind: 'record' });
+  refreshVeloTraceButton('btnRecVtUpload');
 }
 /** 关闭临时对话框后，回到当前骑行应有的状态（不强行弹出已收起的出发引导） */
 function restoreDialog() {
   state.viewRec = null;
   const ride = state.ride;
-  if (ride?.finished && state.finishView) showDetailDialog(...state.finishView);
+  if (ride?.finished && state.finishView) { showDetailDialog(...state.finishView); refreshVeloTraceButton('btnFinishVtUpload'); }
   else if (ride?.started && state.paused) {
-    showDialog('<div class="dialog-ic"><span data-icon="pause" data-size="22"></span></div><h2>已暂停</h2><p>按 <kbd>空格</kbd> 或点击下方按钮继续</p><div class="actions"><button class="btn primary" data-act="go"><span data-icon="play"></span>继续骑行</button></div>', { kind: 'paused' });
+    showDialog('<div class="dialog-ic"><span data-icon="pause" data-size="22"></span></div><h2>已暂停</h2><p>按 <kbd>空格</kbd> 或点击下方按钮继续</p><div class="actions"><button class="btn" data-act="ask-finish">结束并保存</button><button class="btn primary" data-act="go"><span data-icon="play"></span>继续骑行</button></div>', { kind: 'paused' });
   } else if (ride?.started || !state.route || state.guideDismissed) showDialog(null);
   else state.trainer?.state === 'connected' ? readyDialog(state.trainer.kind === 'sim') : welcomeDialog();
 }
@@ -347,7 +430,11 @@ const profile = new Profile($('profile'), $('profileTip'));
 rideMap.addEventListener('loading', (e) => setLoading('map', e.detail.loading ? (e.detail.text || '正在加载地图…') : null, e.detail.loading ? 5000 : 0));
 
 rideMap.addEventListener('mode', (e) => {
-  document.querySelectorAll('#camModes button').forEach((b) => b.classList.toggle('active', b.dataset.mode === e.detail.mode));
+  document.querySelectorAll('#camModes button').forEach((b) => {
+    const active = b.dataset.mode === e.detail.mode;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-checked', active ? 'true' : 'false');
+  });
   if (e.detail.byUser && state.ride?.started) toast('已切换到自由浏览，点“跟随”回到骑手', 'warn', 2600);
 });
 document.querySelectorAll('#camModes button').forEach((b) => b.addEventListener('click', () => setCamera(b.dataset.mode)));
@@ -358,15 +445,23 @@ function setCamera(mode) {
 }
 
 $('btn3d').classList.toggle('on', settings.terrain);
+$('btn3d').setAttribute('aria-pressed', settings.terrain ? 'true' : 'false');
 $('btn3d').onclick = () => {
   settings.terrain = !settings.terrain; saveSettings();
   rideMap.setTerrain(settings.terrain);
   $('btn3d').classList.toggle('on', settings.terrain);
+  $('btn3d').setAttribute('aria-pressed', settings.terrain ? 'true' : 'false');
   toast(settings.terrain ? '3D 地形已开启' : '3D 地形已关闭');
 };
 
-$('basemapMenu').innerHTML = Object.entries(BASEMAPS).map(([id, b]) => `<button class="menu-item" data-basemap="${id}">${b.label}</button>`).join('');
-function markBasemap() { document.querySelectorAll('[data-basemap]').forEach((b) => b.classList.toggle('active', b.dataset.basemap === settings.basemap)); }
+$('basemapMenu').innerHTML = Object.entries(BASEMAPS).map(([id, b]) => `<button class="menu-item" role="menuitemradio" data-basemap="${escapeHtml(id)}">${escapeHtml(b.label)}</button>`).join('');
+function markBasemap() {
+  document.querySelectorAll('[data-basemap]').forEach((b) => {
+    const active = b.dataset.basemap === settings.basemap;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-checked', active ? 'true' : 'false');
+  });
+}
 markBasemap();
 $('basemapMenu').addEventListener('click', (e) => {
   const id = e.target.closest('[data-basemap]')?.dataset.basemap;
@@ -376,19 +471,34 @@ $('basemapMenu').addEventListener('click', (e) => {
   closeMenus();
 });
 
-function closeMenus() { document.querySelectorAll('.menu.open').forEach((m) => m.classList.remove('open')); }
-[['btnBasemap', 'basemapMenu'], ['btnSettings', 'settingsMenu']].forEach(([btn, menu]) => {
+const MENU_PAIRS = [['btnBasemap', 'basemapMenu'], ['btnSettings', 'settingsMenu']];
+function closeMenus() {
+  for (const [btn, menu] of MENU_PAIRS) {
+    $(menu).classList.remove('open');
+    $(btn).setAttribute('aria-expanded', 'false');
+  }
+}
+MENU_PAIRS.forEach(([btn, menu]) => {
   $(btn).addEventListener('click', (e) => {
     e.stopPropagation();
     const open = !$(menu).classList.contains('open');
     closeMenus();
     $(menu).classList.toggle('open', open);
+    $(btn).setAttribute('aria-expanded', open ? 'true' : 'false');
   });
 });
 document.addEventListener('click', (e) => { if (!e.target.closest('.menu')) closeMenus(); });
 function hideNonBlockingDialog() {
   if (state.dialogKind === 'welcome' || state.dialogKind === 'ready') showDialog(null);
 }
+$('btnBackup').onclick = () => {
+  closeMenus();
+  training.open('athlete');
+  requestAnimationFrame(() => {
+    const btn = $('trainBody').querySelector('[data-a="backup-export"]');
+    btn?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  });
+};
 $('btnLog').onclick = () => { closeMenus(); hideNonBlockingDialog(); $('historyDrawer').classList.remove('open'); training.close(); $('drawer').classList.add('open'); updateReadyBanner(); };
 $('btnLogClose').onclick = () => { $('drawer').classList.remove('open'); updateReadyBanner(); };
 
@@ -405,9 +515,18 @@ async function loadIndex({ load = true } = {}) {
   sel.innerHTML = `<optgroup label="预置路线">${preset.map(opt).join('')}</optgroup>`
     + (mine.length ? `<optgroup label="我导入的">${list.filter((r) => r.imported).map(opt).join('')}</optgroup>` : '');
   sel.value = list.some((r) => r.id === settings.routeId) ? settings.routeId : list[0]?.id;
-  sel.onchange = () => {
-    if (state.ride?.started && !state.ride.finished && !confirm('切换路线会结束当前未保存的骑行，继续？')) { sel.value = state.entry.id; return; }
-    settings.routeId = sel.value; saveSettings(); loadRoute(list.find((r) => r.id === sel.value));
+  sel.onchange = async () => {
+    const nextId = sel.value;
+    if (state.ride?.started && !state.ride.finished) {
+      const ok = await confirmDialog({
+        title: '切换路线？',
+        body: '切换路线会结束当前未保存的骑行进度，确定继续？',
+        okText: '切换路线',
+        danger: true,
+      });
+      if (!ok) { sel.value = state.entry.id; return; }
+    }
+    settings.routeId = nextId; saveSettings(); loadRoute(list.find((r) => r.id === nextId));
   };
   if (load) await loadRoute(list.find((r) => r.id === sel.value));
 }
@@ -437,7 +556,11 @@ async function applyRoute() {
   for (let i = 1; i < state.route.ele.length; i++) cg.push(cg[i - 1] + Math.max(0, state.route.ele[i] - state.route.ele[i - 1]));
   state.cumGain = cg;
   profile.setRoute(state.route);
-  await rideMap.setRoute(state.route);
+  try {
+    await rideMap.setRoute(state.route);
+  } catch (e) {
+    log('err', `地图加载路线失败（离线或 WebGL 不可用）：${e.message}`);
+  }
   resetRide();
   await loadBests();
 }
@@ -449,7 +572,7 @@ async function loadBests() {
   if (routeKey() !== key) return; // 期间已切换路线
   state.pb = bests(recs);
   state.ghost = settings.ghost && state.pb.best ? new Ghost(state.pb.best.samples) : null;
-  if (state.pb.best) log('info', `个人最好 ${fmtTime(state.pb.best.elapsed)}（${new Date(state.pb.best.startWall).toLocaleDateString()}）${state.ghost ? '，幽灵骑手已就位' : ''}`);
+  if (state.pb.best) log('info', `个人最好 ${fmtTime(recordRouteElapsed(state.pb.best) ?? state.pb.best.elapsed)}（${new Date(state.pb.best.startWall).toLocaleDateString()}）${state.ghost ? '，幽灵骑手已就位' : ''}`);
 }
 
 function resetRide() {
@@ -459,7 +582,8 @@ function resetRide() {
   state.ride.autoPause = settings.autoPause;
   state.powerSmoother.reset();
   Object.assign(state, {
-    lastSent: null, lastSentAt: 0, paused: false, startShown: false, finishShown: false,
+    lastSent: null, lastAttemptKey: null, lastSentAt: 0, paused: false, startShown: false, finishShown: false,
+    timedOut: false, sawCadence: false, zeroCadenceSince: 0, ergPaused: false,
     finishView: null, finishRec: null, lastHudAt: 0, lastCountdown: null, routeLoopNotified: false,
     stepStats: { index: -1, sum: 0, n: 0 },
   });
@@ -467,6 +591,7 @@ function resetRide() {
   rideMap.setMode('free');
   rideMap.overview();
   syncControls();
+  if (state.pendingSnap) return; // boot() 待展示恢复存档弹窗，不先闪出欢迎弹窗
   if (state.guideDismissed) { showDialog(null); updateReadyBanner(); }
   else state.trainer?.state === 'connected' ? readyDialog(state.trainer.kind === 'sim') : welcomeDialog();
 }
@@ -482,18 +607,23 @@ function paintDeviceBtn(kind, s, devName = '') {
   const btn = $(m.btn);
   const ic = btn.querySelector('.dev-ic');
   const lbl = btn.querySelector('.lbl');
-  const busy = s === 'connecting' || s === 'reconnecting';
+  const connecting = s === 'connecting';
+  const reconnecting = s === 'reconnecting';
+  const busy = connecting || reconnecting;
   btn.classList.toggle('on', s === 'connected');
   btn.classList.toggle('busy', busy);
   btn.classList.toggle('err', s === 'error');
-  btn.disabled = busy;
+  btn.disabled = connecting; // 重连中允许点击取消，不锁死按钮
   setIcon(ic, busy ? 'loader-2' : m.icon);
   if (s === 'connected') {
     lbl.textContent = kind === 'sim' ? '模拟中' : (devName || m.label);
     btn.title = kind === 'sim' ? '键盘模拟运行中，点击关闭' : `已连接 ${devName || m.label}，点击断开`;
-  } else if (busy) {
-    lbl.textContent = s === 'reconnecting' ? '重连中…' : '连接中…';
-    btn.title = s === 'reconnecting' ? '设备重连中…' : '正在连接蓝牙设备…';
+  } else if (reconnecting) {
+    lbl.textContent = '重连中…';
+    btn.title = '设备重连中，点击取消重连';
+  } else if (connecting) {
+    lbl.textContent = '连接中…';
+    btn.title = '正在连接蓝牙设备…';
   } else {
     lbl.textContent = m.label;
     btn.title = m.title;
@@ -507,13 +637,23 @@ function wireDevice(dev) {
     paintDeviceBtn(dev.kind, s, dev.name);
     log(s === 'error' ? 'err' : 'info', `[${dev.name || dev.kind}] ${e.detail.text}`);
     if (s === 'connected') {
-      if (dev.kind !== 'hr') state.lastSent = null; // 断线重连后立即补发坡度/ERG
+      if (dev.kind !== 'hr') { state.lastSent = null; state.lastAttemptKey = null; state.timedOut = false; } // 断线重连后立即补发坡度/ERG
       toast(`${dev.name} 已连接`);
     } else if (s === 'reconnecting') {
       toast(e.detail.text, 'warn');
     } else if (s === 'disconnected') {
       if (dev.kind === 'hr' && state.hr === dev) { state.hr = null; state.ride?.setInput({ heartRate: null }); }
-      if (dev.kind !== 'hr' && state.trainer === dev) { state.trainer = null; state.powerSmoother.reset(); state.ride?.setInput({ power: 0, cadence: 0 }); }
+      if (dev.kind !== 'hr' && state.trainer === dev) {
+        state.trainer = null;
+        state.powerSmoother.reset();
+        state.timedOut = false;
+        state.sawCadence = false;
+        state.zeroCadenceSince = 0;
+        state.ergPaused = false;
+        state.lastSent = null;
+        state.lastAttemptKey = null;
+        state.ride?.setInput({ power: 0, cadence: 0 });
+      }
       if (e.detail.text !== '已断开' && e.detail.text !== '已停止') toast(`${dev.name || '设备'}：${e.detail.text}`, 'err');
     }
     syncControls();
@@ -521,14 +661,24 @@ function wireDevice(dev) {
   });
   dev.addEventListener('data', (e) => {
     const d = e.detail;
+    const now = performance.now();
     const input = {};
     if (dev.kind !== 'hr') {
       if (d.power != null) {
-        input.power = d.power;
-        state.powerSmoother.push(d.power, performance.now());
+        input.power = Math.max(0, d.power);
+        state.powerSmoother.push(input.power, now);
       }
-      if (d.cadence != null) input.cadence = d.cadence;
-      state.lastDataAt = performance.now();
+      if (d.cadence != null) {
+        input.cadence = Math.max(0, d.cadence);
+        state.sawCadence = true;
+        if (input.cadence > 0) state.zeroCadenceSince = 0;
+        else if (!state.zeroCadenceSince) state.zeroCadenceSince = now;
+      } else if (!state.sawCadence && d.power != null) {
+        if (d.power > 0) state.zeroCadenceSince = 0;
+        else if (!state.zeroCadenceSince) state.zeroCadenceSince = now;
+      }
+      state.lastDataAt = now;
+      state.timedOut = false;
     }
     if (d.heartRate != null && (dev.kind === 'hr' || !state.hr)) input.heartRate = d.heartRate;
     state.ride?.setInput(input);
@@ -537,15 +687,38 @@ function wireDevice(dev) {
 
 async function connectTrainer(kind) {
   unlockAudio();
-  // 已连接同类型设备：再次点击即为断开/停止
+  // 已连接或正在重连同类型设备：再次点击即为断开/取消重连
   if (state.trainer && state.trainer.kind === kind) {
-    if (state.ride?.started && !state.ride.finished && !confirm(`正在骑行中，确定${kind === 'sim' ? '关闭键盘模拟' : '断开骑行台'}？`)) return;
-    state.trainer.disconnect();
+    if (state.trainer.state === 'reconnecting') {
+      state.trainer?.disconnect();
+      toast('已取消骑行台重连', 'warn', 2400);
+      return;
+    }
+    if (state.ride?.started && !state.ride.finished) {
+      const ok = await confirmDialog({
+        title: kind === 'sim' ? '关闭键盘模拟？' : '断开骑行台？',
+        body: `当前正在骑行中，确定${kind === 'sim' ? '关闭键盘模拟' : '断开骑行台连接'}？`,
+        okText: kind === 'sim' ? '关闭模拟' : '断开连接',
+        danger: true,
+        iconName: kind === 'sim' ? 'keyboard' : 'bluetooth',
+      });
+      if (!ok) return;
+    }
+    state.trainer?.disconnect();
     toast(kind === 'sim' ? '已停止键盘模拟' : '骑行台已断开', 'warn', 2400);
     return;
   }
   if (state.trainer) {
-    state.trainer.disconnect();
+    if (state.ride?.started && !state.ride.finished) {
+      const ok = await confirmDialog({
+        title: kind === 'sim' ? '切换为键盘模拟？' : '切换为真实骑行台？',
+        body: `当前正在骑行中，切换将断开${state.trainer.kind === 'sim' ? '键盘模拟' : '已连接的骑行台'}。确定继续？`,
+        okText: '确认切换',
+        iconName: kind === 'sim' ? 'keyboard' : 'bluetooth',
+      });
+      if (!ok) return;
+    }
+    state.trainer?.disconnect();
     state.trainer = null;
   }
   const dev = kind === 'sim' ? new SimulatedTrainer() : new FtmsTrainer();
@@ -553,8 +726,15 @@ async function connectTrainer(kind) {
   const t0 = performance.now();
   try {
     await dev.connect();
+    // 防止蓝牙配对窗口期间并发点开了另一个源（如模拟器）导致双源同时推数
+    if (state.trainer && state.trainer !== dev) {
+      const prev = state.trainer;
+      state.trainer = null;
+      prev?.disconnect();
+    }
     state.trainer = dev;
     state.lastSent = null;
+    state.lastAttemptKey = null;
     state.lastHudAt = 0;
     syncControls();
     if (state.ride && !state.ride.started) {
@@ -579,15 +759,37 @@ async function connectTrainer(kind) {
 async function connectHr() {
   unlockAudio();
   if (state.hr) {
-    if (state.ride?.started && !state.ride.finished && !confirm('正在骑行中，确定断开心率带？')) return;
-    state.hr.disconnect();
+    if (state.hr.state === 'reconnecting') {
+      state.hr?.disconnect();
+      toast('已取消心率带重连', 'warn', 2400);
+      return;
+    }
+    if (state.ride?.started && !state.ride.finished) {
+      const ok = await confirmDialog({
+        title: '断开心率带？',
+        body: '当前正在骑行中，确定断开心率带连接？',
+        okText: '断开连接',
+        danger: true,
+        iconName: 'heart',
+      });
+      if (!ok) return;
+    }
+    state.hr?.disconnect();
     toast('心率带已断开', 'warn', 2400);
     return;
   }
   const dev = new HeartRateMonitor();
   wireDevice(dev);
   const t0 = performance.now();
-  try { await dev.connect(); state.hr = dev; } catch (e) {
+  try {
+    await dev.connect();
+    if (state.hr && state.hr !== dev) {
+      const prev = state.hr;
+      state.hr = null;
+      prev?.disconnect();
+    }
+    state.hr = dev;
+  } catch (e) {
     paintDeviceBtn('hr', 'disconnected');
     if (e.name === 'NotFoundError') {
       if (performance.now() - t0 < 350) {
@@ -612,26 +814,51 @@ $('btnTrainer').onclick = () => needBluetooth() && connectTrainer('ftms');
 $('btnHr').onclick = () => needBluetooth() && connectHr();
 $('btnSim').onclick = () => connectTrainer('sim');
 
-// ---------- 坡度下发 ----------
+// ---------- 坡度 / ERG 下发 ----------
 function sendGrade(now) {
-  const t = state.trainer;
-  if (!t || t.state !== 'connected' || state.sending) return;
+  const t = state.trainer, ride = state.ride;
+  if (!t || t.state !== 'connected' || state.sending || !ride || ride.finished) return;
   const w = workoutStatus();
   if (w && !w.done && state.wk.mode === 'erg' && w.watts != null) {
-    // ERG：骑行台锁定目标功率，路线仍按实际功率前进。lastSent 存 'erg:<W>'，重连或切回坡度时置空即可重发
+    // ERG 防螺旋死锁保护：未开始、手动/自动暂停、数据超时或踏频为 0 超过 3 s 时改为平路 0% 阻力，踩踏后自动恢复
+    const suspend = shouldSuspendErg({
+      paused: state.paused,
+      autoPaused: ride.autoPaused,
+      started: ride.started,
+      dataAgeMs: ride.started && state.lastDataAt ? now - state.lastDataAt : 0,
+      zeroCadenceMs: state.zeroCadenceSince ? now - state.zeroCadenceSince : 0,
+    });
+    state.ergPaused = suspend;
+    if (suspend) {
+      const key = 'erg:pause';
+      if (key !== state.lastAttemptKey || (state.lastSent !== 0 && now - state.lastSentAt >= 3000)) {
+        state.sending = true;
+        state.lastAttemptKey = key; state.lastSentAt = now;
+        Promise.resolve(t.setSimulation({ grade: 0, crr: ride.rider.crr, cw: 0.51 }))
+          .then((res) => { state.lastSent = res?.ok ? 0 : null; })
+          .finally(() => { state.sending = false; });
+      }
+      return;
+    }
     const key = `erg:${w.watts}`;
-    if ((key !== state.lastSent && now - state.lastSentAt >= 1000) || now - state.lastSentAt >= 3000) {
+    if ((key !== state.lastAttemptKey && now - state.lastSentAt >= 1000) || now - state.lastSentAt >= 3000) {
       state.sending = true;
-      state.lastSent = key; state.lastSentAt = now;
-      Promise.resolve(t.setTargetPower(w.watts)).finally(() => { state.sending = false; });
+      state.lastAttemptKey = key; state.lastSentAt = now;
+      Promise.resolve(t.setTargetPower(w.watts))
+        .then((res) => { state.lastSent = res?.ok ? key : null; })
+        .finally(() => { state.sending = false; });
     }
     return;
   }
-  const g = trainerGrade(state.ride.position.grade, settings.difficulty / 100, settings.descent / 100);
-  if ((g !== state.lastSent && now - state.lastSentAt >= 500) || now - state.lastSentAt >= 3000) {
+  state.ergPaused = false;
+  if (state.paused) return;
+  const g = trainerGrade(ride.position.grade, settings.difficulty / 100, settings.descent / 100);
+  if ((g !== state.lastAttemptKey && now - state.lastSentAt >= 500) || now - state.lastSentAt >= 3000) {
     state.sending = true;
-    state.lastSent = g; state.lastSentAt = now;
-    Promise.resolve(t.setSimulation({ grade: g, crr: state.ride.rider.crr, cw: 0.51 })).finally(() => { state.sending = false; });
+    state.lastAttemptKey = g; state.lastSentAt = now;
+    Promise.resolve(t.setSimulation({ grade: g, crr: ride.rider.crr, cw: 0.51 }))
+      .then((res) => { state.lastSent = res?.ok ? g : null; })
+      .finally(() => { state.sending = false; });
   }
 }
 
@@ -641,14 +868,23 @@ setInterval(() => {
   const dt = Math.min(1, (now - state.lastPhysicsAt) / 1000);
   state.lastPhysicsAt = now;
   const ride = state.ride;
-  if (!ride || state.paused) return;
-  if (state.trainer && now - state.lastDataAt > 3000) {
-    ride.setInput({ power: 0, cadence: 0 });
-    state.powerSmoother.push(0, now);
+  if (!ride || ride.finished) return;
+  if (state.paused) {
+    // 手动暂停若恰逢上一条蓝牙指令在途，持续检查并在空档补发平路 0% 释放 ERG
+    if (state.wk && !state.wk.done && state.wk.mode === 'erg' && state.lastSent !== 0) sendGrade(now);
+    return;
+  }
+  if (state.trainer && state.lastDataAt > 0 && now - state.lastDataAt > 3000) {
+    if (!state.timedOut) {
+      state.timedOut = true;
+      ride.setInput({ power: 0, cadence: 0 });
+      state.powerSmoother.reset();
+      state.powerSmoother.push(0, now);
+    }
   }
   const w = workoutStatus();
-  // 有未完成课表时，路线到终点不强行打断课表，改为无缝续骑
-  ride.continueAfterEnd = !!(w && !w.done);
+  // 有未完成课表时（或已在续骑模式下越过终点后），保持 continueAfterEnd=true，绝不截断距离或误自动完赛
+  ride.continueAfterEnd = !!(w && !w.done) || ride.extended || (ride.routeCompleted && ride.dist > state.route.length);
   ride.target = w && !w.done ? { st: w.index, tw: w.watts } : null; // 随 1 Hz 记录点保存目标与步骤
   const wasRouteCompleted = ride.routeCompleted;
   ride.update(dt);
@@ -678,6 +914,10 @@ setInterval(() => {
     updateReadyBanner();
   }
   if (ride.finished && !state.finishShown) { state.finishShown = true; onFinish(); }
+  if (ride.finished) {
+    if (state.trainer?.kind === 'sim') state.trainer.speedKmh = 0;
+    return;
+  }
   if (state.trainer?.kind === 'sim') state.trainer.speedKmh = ride.speed * 3.6;
   sendGrade(now);
 }, PHYSICS_MS);
@@ -693,7 +933,7 @@ function frame(now) {
   if (ride && route) {
     // 两次物理步之间按当前速度外推，镜头与标记逐帧连续移动
     const lead = ride.finished || state.paused || ride.autoPaused ? 0 : Math.min(ride.speed * (now - state.lastPhysicsAt) / 1000, ride.speed * 0.2);
-    const d = ride.continueAfterEnd ? ride.dist + lead : Math.min(route.length, ride.dist + lead);
+    const d = (ride.continueAfterEnd || ride.extended) ? ride.dist + lead : Math.min(route.length, ride.dist + lead);
     rideMap.frame(d, dt);
     profile.setDist(d);
     profile.draw();
@@ -705,10 +945,10 @@ function frame(now) {
 function render(d, now) {
   const ride = state.ride, route = state.route, inp = ride.input;
   const p = route.atTrack(d);
-  renderGhost(d);
-  // 数值卡片每 500 ms 更新一次（并配合 3 秒滚动平均功率），读数沉稳不闪眼
+  // 数值卡片与幽灵骑手每 500 ms 更新一次（并配合 3 秒滚动平均功率），读数沉稳不闪眼
   if (now - state.lastHudAt >= HUD_MS) {
     state.lastHudAt = now;
+    renderGhost(d);
     const rawPower = Math.max(0, inp.power || 0);
     const power = settings.powerSmooth ? state.powerSmoother.value(now) : rawPower;
     setText('mPower', String(Math.round(power)));
@@ -727,8 +967,11 @@ function render(d, now) {
     const w = state.wk && !state.wk.done ? workoutAt(state.wk.tl, Math.max(0, ride.elapsed - state.wk.startAt), settings.ftp, state.wk.scale) : null;
     const ergActive = !!(w && !w.done && state.wk.mode === 'erg' && w.watts != null);
     $('gradeCard').classList.toggle('erg-active', ergActive);
+    $('ergBadge').classList.toggle('paused', ergActive && state.ergPaused);
+    setText('ergBadge', ergActive && state.ergPaused ? 'ERG 已暂缓' : 'ERG 控功中');
     $('gradeSubSim').hidden = ergActive;
     $('gradeSubErg').hidden = !ergActive;
+    setText('gradeSubErg', state.ergPaused ? '暂停或停踩中 · 阻力已释放，踩踏恢复 ERG' : '骑行台锁目标功率 · 坡度仅影响车速');
     setText('gSent', typeof state.lastSent === 'number' ? state.lastSent.toFixed(1) : '--');
     setText('gDiff', String(settings.difficulty));
     const gi = Math.min(p.i, state.cumGain.length - 1);
@@ -746,7 +989,7 @@ function render(d, now) {
     setText('tTimeLbl', ap ? '已自动暂停' : state.paused ? '已手动暂停' : '用时');
     $('tTimeLbl').classList.toggle('paused', ap || state.paused);
     setText('tDist', (d / 1000).toFixed(2));
-    setText('tGain', String(Math.round(d > route.length ? state.cumGain.at(-1) : state.cumGain[gi])));
+    setText('tGain', String(Math.round(d > route.length ? Math.max(state.cumGain.at(-1) || 0, ride.eleGain) : state.cumGain[gi])));
     const pct = Math.min(100, (d / route.length) * 100);
     setText('tPct', String(Math.floor(pct)));
     $('progressBar').style.width = `${pct}%`;
@@ -775,16 +1018,18 @@ function renderGhost(d) {
 }
 
 function renderAhead(d) {
-  const route = state.route, bars = $('aheadBars');
+  const route = state.route, ride = state.ride, bars = $('aheadBars');
   if (bars.childElementCount !== 10) bars.innerHTML = '<i></i>'.repeat(10);
-  const trk = route.atTrack(d);
+  const grades = aheadGrades(route, d, !!(ride?.continueAfterEnd || ride?.extended), 10, 100);
   let sum = 0, n = 0;
   [...bars.children].forEach((el, k) => {
-    const a = trk.routeDist + k * 100 * trk.dir;
-    const b = trk.dir > 0 ? Math.min(route.length, a + 100) : Math.max(0, a - 100);
-    const span = Math.abs(b - a);
-    if (span < 5) { el.style.height = '3px'; el.style.backgroundColor = 'rgba(255,255,255,.08)'; el.title = ''; return; }
-    const g = ((route.at(b).ele - route.at(a).ele) / span) * 100;
+    const g = grades[k];
+    if (g == null) {
+      el.style.height = '3px';
+      el.style.backgroundColor = 'rgba(255,255,255,.08)';
+      el.title = '';
+      return;
+    }
     sum += g; n++;
     el.style.height = `${Math.max(8, Math.min(100, (Math.max(g, 0) / 12) * 100))}%`;
     el.style.backgroundColor = gradeColor(g);
@@ -809,24 +1054,42 @@ function renderSegment(d) {
   pill.classList.add('show');
 }
 
+function playFinishBeep() {
+  const now = performance.now();
+  if (!settings.audio || now - state.lastFinishBeepAt < 2000) return;
+  state.lastFinishBeepAt = now;
+  beepFinish();
+}
+
 const fmtDelta = (s) => `${s > 0 ? '+' : '−'}${fmtTime(Math.abs(s))}`;
 function onFinish({ early = false } = {}) {
   const ride = state.ride;
-  if (settings.audio) beepFinish();
-  if (state.wk && !state.wk.done && state.trainer?.state === 'connected') {
-    // 提前结束而训练未完：退出 ERG，免得骑行台一直锁在目标功率
-    Promise.resolve(state.trainer.setSimulation({ grade: 0, crr: ride.rider.crr, cw: 0.51 })).catch(() => {});
-    state.wk.done = true;
-    log('info', '骑行已结束，骑行台恢复为平路阻力');
+  const workoutCompleted = state.wk ? !!state.wk.done : null;
+  playFinishBeep();
+  if (state.trainer?.state === 'connected') {
+    // 骑行结束：无论之前是 ERG 还是爬坡模拟，统一恢复平路 0% 阻力，并锁定 lastSent=0
+    state.lastSent = 0;
+    state.lastAttemptKey = 0;
+    state.lastSentAt = performance.now();
+    state.ergPaused = false;
+    Promise.resolve(state.trainer.setSimulation({ grade: 0, crr: ride.rider.crr, cw: 0.51 }))
+      .then((res) => { if (res === null) state.lastSent = null; })
+      .catch(() => {});
+    if (state.wk && !state.wk.done) log('info', '骑行已结束，骑行台恢复为平路阻力');
   }
+  if (state.wk) state.wk.done = true;
   const rec = historyRecord(ride, routeKey(), state.route.name);
   rec.ftp = settings.ftp; // IF/TSS 按当时的 FTP 计算
   rec.athlete = athleteSnapshot();
   rec.workout = state.wk ? resolvedWorkout() : null;
+  if (state.wk) rec.workoutCompleted = workoutCompleted;
   if (early) rec.partial = true;
   state.finishRec = rec;
   // 与此前的最好比（恢复后再次完赛时排除自己；提前结束未完路线不参与路线 PB 比较）
   const prev = !early && state.pb.best && state.pb.best.id !== rec.id ? state.pb.best : null;
+  const curRouteTime = recordRouteElapsed(rec);
+  const prevRouteTime = prev ? recordRouteElapsed(prev) : null;
+  const isNewPb = curRouteTime != null && prevRouteTime != null && curRouteTime < prevRouteTime;
   const prevSeg = state.pb.seg;
   const segs = state.route.segments.filter((s) => s.timed).map((s) => {
     const r = ride.segmentResult(s.id);
@@ -837,13 +1100,15 @@ function onFinish({ early = false } = {}) {
   }).join('');
   const verdict = early
     ? `已提前结束并保存（完成路线 ${Math.min(100, Math.round((ride.dist / state.route.length) * 100))}%）`
-    : !prev ? '第一次完成这条路线' : ride.elapsed < prev.elapsed
-      ? `<span class="pb">新的个人最好！</span>比之前快 ${fmtTime(prev.elapsed - ride.elapsed)}`
-      : `比个人最好慢 ${fmtTime(ride.elapsed - prev.elapsed)}`;
-  putHistory(rec).then(() => { loadBests(); training.refresh(); }).catch((e) => { log('err', `保存骑行记录失败：${e.message}`); toast(`保存骑行记录失败：${e.message}`, 'err', 5000); });
+    : !prev || curRouteTime == null || prevRouteTime == null ? '第一次完成这条路线' : isNewPb
+      ? `<span class="pb">新的个人最好！</span>比之前快 ${fmtTime(prevRouteTime - curRouteTime)}`
+      : `比个人最好慢 ${fmtTime(curRouteTime - prevRouteTime)}`;
+  putHistory(rec)
+    .then(() => { clearRideLoadCache(); loadBests(); training.refresh(); })
+    .catch((e) => { log('err', `保存骑行记录失败：${e.message}`); toast(`保存骑行记录失败：${e.message}`, 'err', 5000); });
   const titlePrefix = early ? '已保存' : '完成';
-  const finishHtml = `<div class="dialog-ic"><span data-icon="${!early && prev && ride.elapsed < prev.elapsed ? 'trophy' : 'flag'}" data-size="22"></span></div>
-    <h2>${titlePrefix} ${escapeHtml(state.route.name)}</h2><p>${verdict}<br>${new Date().toLocaleString()}</p>
+  const finishHtml = `<div class="dialog-ic"><span data-icon="${isNewPb ? 'trophy' : 'flag'}" data-size="22"></span></div>
+    <h2>${titlePrefix} ${escapeHtml(state.route.name)}</h2><p>${verdict}<br>${escapeHtml(new Date().toLocaleString())}</p>
     <div class="stats">
       <div><span class="eyebrow">用时</span><b>${fmtTime(ride.elapsed)}</b></div>
       <div><span class="eyebrow">均功</span><b>${Math.round(ride.avgPower || 0)}<em>W</em></b></div>
@@ -851,13 +1116,58 @@ function onFinish({ early = false } = {}) {
       ${segs}
     </div>
     ${detailHtml(ride.samples, settings.ftp, { workout: rec.workout, athlete: rec.athlete })}
-    <div class="actions"><button class="btn" data-act="ai-ride" title="整理成 Markdown，复制后粘贴给你的 AI 助手"><span data-icon="copy"></span>复制给 AI</button><button class="btn primary" data-act="export"><span data-icon="download"></span>导出 FIT</button><button class="btn" data-act="export-tcx">TCX</button><button class="btn" data-act="again"><span data-icon="rotate-ccw"></span>再骑一次</button></div>`;
+    <div class="actions"><button class="btn" data-act="vt-upload" id="btnFinishVtUpload" hidden title="将本次骑行 FIT 直接发送到本机运行中的 VeloTrace"><span data-icon="upload"></span>同步到 VeloTrace</button><button class="btn" data-act="ai-ride" title="整理成 Markdown，复制后粘贴给你的 AI 助手"><span data-icon="copy"></span>复制给 AI</button><button class="btn primary" data-act="export"><span data-icon="download"></span>导出 FIT</button><button class="btn" data-act="export-tcx">TCX</button><button class="btn" data-act="again"><span data-icon="rotate-ccw"></span>再骑一次</button></div>`;
   state.finishView = [finishHtml, ride.samples, settings.ftp, { athlete: rec.athlete, kind: 'finish' }];
   showDetailDialog(...state.finishView);
+  refreshVeloTraceButton('btnFinishVtUpload');
   syncControls();
   log('info', `${titlePrefix}：用时 ${fmtTime(ride.elapsed)}，均功 ${Math.round(ride.avgPower || 0)} W`);
   persist();
   keepAwake(false);
+}
+
+async function refreshVeloTraceButton(btnId) {
+  const api = window.velorealmDesktop;
+  if (!api?.getVeloTraceStatus) return;
+  try {
+    const status = await api.getVeloTraceStatus();
+    const el = $(btnId);
+    if (el && status?.running) el.hidden = false;
+  } catch { /* 桌面桥不可用或 VeloTrace 未启动 */ }
+}
+
+let vtUploading = false;
+async function uploadToVeloTrace(ride, routeId, opts, btn = null) {
+  const api = window.velorealmDesktop;
+  if (!api?.sendFitToVeloTrace || vtUploading) return;
+  if (!ride?.samples?.length) { toast('还没有骑行数据', 'warn'); return; }
+  vtUploading = true;
+  const prevHtml = btn ? btn.innerHTML : null;
+  if (btn) { btn.disabled = true; btn.textContent = '同步中…'; }
+  setLoading('vt', '正在发送 FIT 到 VeloTrace…');
+  try {
+    const bytes = rideToFit(ride, opts || { ftp: settings.ftp, workout: state.wk ? resolvedWorkout() : null });
+    const stamp = new Date(ride.startWall ?? Date.now()).toISOString().slice(0, 16).replace(/[-:T]/g, '');
+    const filename = `velorealm-${routeId.replace(/[^\w@-]/g, '_')}-${stamp}.fit`;
+    const res = await api.sendFitToVeloTrace(filename, bytes);
+    if (res?.ok) {
+      toast('已同步到本机 VeloTrace', 'ok', 4500);
+      log('info', `已将 ${filename} 上传到 VeloTrace`);
+    } else {
+      toast(res?.error || '发送到 VeloTrace 失败，可先导出 FIT 手动导入', 'warn', 5500);
+      log('err', `发送到 VeloTrace 失败：${res?.error || '未知错误'}`);
+    }
+  } catch (e) {
+    toast(`发送到 VeloTrace 失败：${e.message}`, 'err', 5000);
+    log('err', `发送到 VeloTrace 异常：${e.message}`);
+  } finally {
+    vtUploading = false;
+    setLoading('vt', null);
+    if (btn && btn.isConnected) {
+      btn.disabled = false;
+      btn.innerHTML = prevHtml;
+    }
+  }
 }
 
 function exportRide(kind, ride = state.ride, routeId = state.route.id, opts = null) {
@@ -895,22 +1205,68 @@ const forget = () => enqueue(clearRide).catch(() => {});
 setInterval(persist, AUTOSAVE_MS);
 addEventListener('pagehide', persist);
 
+let booted = false;
+let queuedDeepLink = null;
+
+function handleDeepLink(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'velorealm:') return false;
+    const host = u.hostname.toLowerCase();
+    const seg = decodeURIComponent(u.pathname.replace(/^\/+/, ''));
+    if (host === 'training') {
+      training.open(seg === 'library' || seg === 'athlete' ? seg : 'plan');
+      return true;
+    }
+    if (host === 'route' && seg && !state.pendingSnap && (!state.ride?.started || state.ride.finished)) {
+      const entry = state.routeList.find((r) => r.id === seg);
+      if (entry) {
+        settings.routeId = entry.id;
+        saveSettings();
+        $('routeSel').value = entry.id;
+        loadRoute(entry).catch((e) => {
+          log('err', `深度链接加载路线失败：${e.message}`);
+          toast(`加载路线失败：${e.message}`, 'err', 5000);
+        });
+        return true;
+      }
+    }
+  } catch { /* 忽略非法 deep link */ }
+  return false;
+}
+
 async function boot() {
   setLoading('boot', '正在读取本地数据与路线…');
   try {
     const snap = await loadRide().catch((e) => { log('err', `读取骑行存档失败：${e.message}`); return null; });
+    if (snap?.started) state.pendingSnap = snap; // 提前占位，防止 loadIndex -> resetRide 闪出欢迎弹窗
     await loadLibrary();
     await loadIndex();
     const baseId = snap?.routeId?.split('@')[0];
     const entry = snap?.started && state.routeList.find((r) => r.id === baseId);
-    if (!entry) { if (snap) forget(); await applyTodayPlan(); return; }
+    if (!entry) {
+      state.pendingSnap = null;
+      if (snap) forget();
+      await applyTodayPlan();
+      booted = true;
+      const pendingUrl = queuedDeepLink;
+      queuedDeepLink = null;
+      const handled = pendingUrl ? handleDeepLink(pendingUrl) : false;
+      if (!handled) restoreDialog();
+      return;
+    }
     state.pendingSnap = snap;
     const done = snap.finished ? '已完成，尚未导出' : `骑到 ${(snap.dist / 1000).toFixed(2)} km`;
     showDialog(`<div class="dialog-ic"><span data-icon="rotate-ccw" data-size="22"></span></div>
       <h2>发现未结束的骑行</h2>
-      <p>${escapeHtml(entry.name)} · ${done}<br>用时 ${fmtTime(snap.elapsed)} · ${new Date(snap.savedAt).toLocaleString()} 保存</p>
+      <p>${escapeHtml(entry.name)} · ${done}<br>用时 ${fmtTime(snap.elapsed)} · ${escapeHtml(new Date(snap.savedAt).toLocaleString())} 保存</p>
       <div class="actions"><button class="btn primary" data-act="resume"><span data-icon="play"></span>${snap.finished ? '查看并导出' : '继续这次骑行'}</button><button class="btn" data-act="discard"><span data-icon="x"></span>放弃</button></div>`, { kind: 'restore' });
+    booted = true;
+    const pendingUrl = queuedDeepLink;
+    queuedDeepLink = null;
+    if (pendingUrl) handleDeepLink(pendingUrl);
   } finally {
+    booted = true;
     setLoading('boot', null);
   }
 }
@@ -920,20 +1276,35 @@ async function resumeSaved() {
   state.pendingSnap = null;
   if (!snap) return;
   if (state.route?.id !== snap.routeId) {
-    const [baseId, laps] = snap.routeId.split('@');
+    const [baseId, laps] = String(snap.routeId || '').split('@');
     const entry = state.routeList.find((r) => r.id === baseId);
+    if (!entry) {
+      forget();
+      toast('存档对应的路线已不存在，已清除存档', 'warn', 4500);
+      await applyTodayPlan();
+      restoreDialog();
+      return;
+    }
     settings.routeId = entry.id;
     settings.laps = { ...settings.laps, [baseId]: Number(laps) || 1 };
     saveSettings();
     $('routeSel').value = entry.id;
     await loadRoute(entry);
   }
-  try { state.ride = Ride.restore(state.route, snap); state.ride.autoPause = settings.autoPause; } catch (e) {
-    log('err', `恢复失败：${e.message}`); toast(`恢复失败：${e.message}`, 'err', 5000); return;
+  try {
+    state.ride = Ride.restore(state.route, snap);
+    state.ride.autoPause = settings.autoPause;
+  } catch (e) {
+    forget();
+    log('err', `恢复失败（已自动清除损坏存档）：${e.message}`);
+    toast(`存档损坏无法恢复，已自动清除：${e.message}`, 'err', 5000);
+    await applyTodayPlan();
+    restoreDialog();
+    return;
   }
   settings.workout = findWorkout(snap.workout?.id, state.library) ? snap.workout.id : ''; saveSettings(); $('workoutSel').value = settings.workout;
   startWorkout(settings.workout, snap.workout?.startAt || 0, snap.workout?.done, snap.workout || {});
-  Object.assign(state, { startShown: true, finishShown: snap.finished, lastSent: null, lastSentAt: 0, lastHudAt: 0 });
+  Object.assign(state, { startShown: true, finishShown: snap.finished, lastSent: null, lastAttemptKey: null, lastSentAt: 0, lastHudAt: 0 });
   log('info', `已恢复骑行：${(snap.dist / 1000).toFixed(2)} km，用时 ${fmtTime(snap.elapsed)}`);
   if (snap.finished) { rideMap.overview(); onFinish({ early: !state.ride.routeCompleted }); return; }
   state.paused = true;
@@ -943,19 +1314,21 @@ async function resumeSaved() {
   const linked = !!state.trainer;
   showDialog(`<div class="dialog-ic"><span data-icon="pause" data-size="22"></span></div><h2>已恢复，暂停中</h2>
     <p>${linked ? '' : '先连接骑行台（或键盘模拟），再'}按 <kbd>空格</kbd> 或下方按钮继续</p>
-    <div class="actions">${linked ? '' : '<button class="btn" data-act="trainer"><span data-icon="bluetooth"></span>连接骑行台</button><button class="btn" data-act="sim"><span data-icon="keyboard"></span>键盘模拟</button>'}<button class="btn primary" data-act="go"><span data-icon="play"></span>继续</button></div>`, { kind: 'paused' });
+    <div class="actions">${linked ? '' : '<button class="btn" data-act="trainer"><span data-icon="bluetooth"></span>连接骑行台</button><button class="btn" data-act="sim"><span data-icon="keyboard"></span>键盘模拟</button>'}<button class="btn" data-act="ask-finish">结束并保存</button><button class="btn primary" data-act="go"><span data-icon="play"></span>继续</button></div>`, { kind: 'paused' });
 }
 
-function discardSaved() {
+async function discardSaved() {
   state.pendingSnap = null;
   forget();
   state.guideDismissed = false;
+  await applyTodayPlan();
   state.trainer?.state === 'connected' ? readyDialog(state.trainer.kind === 'sim') : welcomeDialog();
 }
 
 // ---------- 防息屏 ----------
 let wakeLock = null;
 async function keepAwake(on) {
+  window.velorealmDesktop?.setPowerSaveBlocker?.(!!on);
   try {
     if (on && !wakeLock && 'wakeLock' in navigator && document.visibilityState === 'visible') {
       wakeLock = await navigator.wakeLock.request('screen');
@@ -999,10 +1372,16 @@ function togglePause() {
     return;
   }
   state.paused = !state.paused;
+  if (state.paused) {
+    state.powerSmoother.reset();
+    sendGrade(performance.now()); // 手动暂停时立刻释放 ERG 锁定，防止死锁
+  } else {
+    state.lastAttemptKey = null;
+  }
   state.lastHudAt = 0;
   syncControls();
   showDialog(state.paused
-    ? '<div class="dialog-ic"><span data-icon="pause" data-size="22"></span></div><h2>已暂停</h2><p>按 <kbd>空格</kbd> 或点击下方按钮继续</p><div class="actions"><button class="btn" data-act="do-finish">结束并保存</button><button class="btn primary" data-act="go"><span data-icon="play"></span>继续骑行</button></div>'
+    ? '<div class="dialog-ic"><span data-icon="pause" data-size="22"></span></div><h2>已暂停</h2><p>按 <kbd>空格</kbd> 或点击下方按钮继续</p><div class="actions"><button class="btn" data-act="ask-finish">结束并保存</button><button class="btn primary" data-act="go"><span data-icon="play"></span>继续骑行</button></div>'
     : null, { kind: state.paused ? 'paused' : null });
 }
 
@@ -1032,9 +1411,18 @@ function setAudioEnabled(on) {
 $('btnPause').onclick = togglePause;
 $('btnFinish').onclick = () => confirmFinishDialog();
 $('btnExport').onclick = () => exportRide('fit');
-$('btnReset').onclick = () => {
+$('btnReset').onclick = async () => {
   if (!state.ride?.started) return;
-  if (!state.ride.finished && !confirm('重新开始会丢弃当前未保存的骑行进度，确定重新开始？')) return;
+  if (!state.ride.finished) {
+    const ok = await confirmDialog({
+      title: '重新开始本次骑行？',
+      body: '重新开始会丢弃当前未保存的骑行进度，无法恢复。',
+      okText: '重新开始',
+      danger: true,
+      iconName: 'rotate-ccw',
+    });
+    if (!ok) return;
+  }
   resetRide();
 };
 $('btnPowerSmooth').onclick = () => {
@@ -1072,6 +1460,7 @@ function applyFtp(v) {
   saveSettings();
   $('ftp').value = v;
   state.lastSent = null; // ERG 目标按新 FTP 立即重发
+  state.lastAttemptKey = null;
   renderWorkout(true);
   training.refresh();
   log('info', `FTP 改为 ${v} W（${today} 起）`);
@@ -1088,7 +1477,15 @@ $('laps').onchange = async (e) => {
   const n = Math.max(1, Math.min(20, Math.round(Number(e.target.value)) || 1));
   const id = state.baseJson?.id;
   if (!id) return;
-  if (state.ride?.started && !state.ride.finished && !confirm('修改圈数会重新开始当前骑行，继续？')) { e.target.value = settings.laps?.[id] || 1; return; }
+  if (state.ride?.started && !state.ride.finished) {
+    const ok = await confirmDialog({
+      title: '修改环线圈数？',
+      body: '修改圈数会重新开始当前骑行并丢弃未保存进度，确定继续？',
+      okText: '修改并重新开始',
+      danger: true,
+    });
+    if (!ok) { e.target.value = settings.laps?.[id] || 1; return; }
+  }
   settings.laps = { ...settings.laps, [id]: n };
   saveSettings();
   await applyRoute();
@@ -1107,7 +1504,7 @@ async function loadLibrary() {
   }
 }
 function fillWorkoutSel() {
-  const opt = (w) => `<option value="${w.id}" title="${escapeHtml(w.note || '')}">${escapeHtml(w.name)}</option>`;
+  const opt = (w) => `<option value="${escapeHtml(w.id)}" title="${escapeHtml(w.note || '')}">${escapeHtml(w.name)}</option>`;
   const mine = state.library.filter((w) => !w.builtin);
   $('workoutSel').innerHTML = '<option value="">不训练（按路线坡度骑）</option>'
     + `<optgroup label="内置课表">${state.library.filter((w) => w.builtin).map(opt).join('')}</optgroup>`
@@ -1119,6 +1516,7 @@ function startWorkout(id, startAt, done = false, opt = {}) {
   const adjust = { ...(opt.adjust || {}) };
   state.wk = workout ? { workout, adjust, tl: timeline(workout, adjust), startAt, index: -1, done, scale: opt.scale || 1, mode: opt.mode || 'erg', rev: 0 } : null;
   state.lastSent = null; // 立即按新模式重发
+  state.lastAttemptKey = null;
   renderWorkout(true);
 }
 /** 选用课表（设置菜单、训练面板、当天计划共用） */
@@ -1146,7 +1544,8 @@ function workoutStatus() {
   if (w.done) {
     wk.done = true;
     state.lastSent = null;
-    if (settings.audio && ride.started) beepFinish();
+    state.lastAttemptKey = null;
+    if (ride.started) playFinishBeep();
     if (ride.routeCompleted && !ride.finished) {
       log('info', `训练“${wk.workout.name}”完成（已超路线终点），可随时点击结束并保存`);
       toast(`训练完成：${wk.workout.name}！点底栏 ■ 可结束并保存`, 'ok', 6000);
@@ -1162,6 +1561,7 @@ function workoutStatus() {
     }
     if (ride.started) log('info', `训练第 ${w.index + 1}/${wk.tl.steps.length} 步：${w.step.label} ${tgt}${w.pct != null ? `（${Math.round(w.pct)}% FTP）` : ''}，${fmtTime(w.step.dur)}`);
     state.lastSent = null; // 换步时立即下发（含进出自由骑时切换 ERG / 坡度）
+    state.lastAttemptKey = null;
     state.stepStats = { index: w.index, sum: 0, n: 0 };
     state.lastCountdown = null;
     wk.index = w.index;
@@ -1245,14 +1645,17 @@ function adjustWorkout(kind, stepPct = 5) {
     log('info', `训练模式：${wk.mode === 'erg' ? 'ERG' : '坡度模拟'}`);
   } else if (!w.done && kind === 'extend') {
     wk.adjust[w.index] = (wk.adjust[w.index] || 0) + 60;
+    state.lastCountdown = null;
     log('info', `第 ${w.index + 1} 步延长 1 分钟`);
   } else if (!w.done && kind === 'skip') {
     wk.adjust[w.index] = (wk.adjust[w.index] || 0) - Math.ceil(w.stepLeft);
+    state.lastCountdown = null;
     log('info', `跳过第 ${w.index + 1} 步（${w.step.label}）`);
   } else return;
   wk.tl = timeline(wk.workout, wk.adjust);
   wk.rev++;
   state.lastSent = null;
+  state.lastAttemptKey = null;
   state.lastHudAt = 0;
   renderWorkout(true);
   persist();
@@ -1331,11 +1734,37 @@ $('backupFile').onchange = async (e) => {
   const file = e.target.files[0];
   e.target.value = '';
   if (!file) return;
+  setLoading('backup', `正在校验备份 ${file.name}…`);
+  let raw, preview;
+  try {
+    raw = JSON.parse(await file.text());
+    preview = validateBackup(raw);
+  } catch (err) {
+    setLoading('backup', null);
+    toast(`备份校验失败：${err.message}`, 'err', 6000);
+    log('err', `备份校验失败：${err.message}`);
+    return;
+  }
+  setLoading('backup', null);
+  const skipTotal = Object.values(preview.skipped).reduce((a, b) => a + b, 0);
+  const summary = `将合并导入 ${preview.rides.length} 次骑行、${preview.workouts.length} 个课表、${preview.plans.length} 条计划、${preview.routes.length} 条路线`
+    + (preview.settings ? '，并覆盖本机骑行设置（FTP、体重、底图等）' : '')
+    + (skipTotal ? `\n（已跳过 ${skipTotal} 条格式异常数据）` : '')
+    + '。同 ID 记录会被覆盖，其它已有记录保留。确定继续？';
+  const ok = await confirmDialog({
+    title: `导入备份「${file.name}」？`,
+    body: summary,
+    okText: '确认导入',
+    iconName: 'upload',
+  });
+  if (!ok) return;
   setLoading('backup', `正在导入备份 ${file.name}…`);
   try {
-    const raw = JSON.parse(await file.text());
     const res = await importBackup(raw);
+    clearRideLoadCache();
     if (res.settings) {
+      const prevBasemap = settings.basemap;
+      const prevTerrain = settings.terrain;
       Object.assign(settings, res.settings);
       saveSettings();
       setDifficulty(settings.difficulty);
@@ -1347,13 +1776,26 @@ $('backupFile').onchange = async (e) => {
       $('ftp').value = settings.ftp;
       $('autoPause').checked = settings.autoPause;
       $('ghostOn').checked = settings.ghost;
+      if (state.ride) {
+        Object.assign(state.ride.rider, riderParams());
+        state.ride.autoPause = settings.autoPause;
+      }
+      markBasemap();
+      if (settings.basemap !== prevBasemap) rideMap.setBasemap(settings.basemap);
+      $('btn3d').classList.toggle('on', settings.terrain);
+      $('btn3d').setAttribute('aria-pressed', settings.terrain ? 'true' : 'false');
+      if (settings.terrain !== prevTerrain) rideMap.setTerrain(settings.terrain);
+      state.lastSent = null;
+      state.lastAttemptKey = null;
     }
     await loadLibrary();
     await loadIndex({ load: false });
     await loadBests();
+    await applyTodayPlan();
+    renderWorkout(true);
     training.refresh();
     toast(`已恢复备份：${res.rides} 次骑行、${res.workouts} 个课表、${res.plans} 条计划、${res.routes} 条路线`, 'ok', 6000);
-    log('info', `已导入整库备份 ${file.name}`);
+    log('info', `已导入整库备份 ${file.name}${skipTotal ? `（跳过异常项 ${skipTotal} 条）` : ''}`);
   } catch (err) {
     toast(`导入备份失败：${err.message}`, 'err', 6000);
     log('err', `导入备份失败：${err.message}`);
@@ -1367,9 +1809,9 @@ function escapeHtml(s) { return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&
 // ---------- 训练面板（计划、课表库、运动员） ----------
 const training = initTraining({
   $, settings, state, saveSettings, toast, log, hydrateIcons, fmtTime, escapeHtml, stripHtml,
-  loadLibrary, selectWorkout, applyFtp, applyRider, copyAi, copyText, showRecord,
+  loadLibrary, selectWorkout, applyFtp, applyRider, copyAi, copyText, showRecord, confirmDialog,
   exportDataBackup, importDataBackup,
-  ftpChanged: () => { $('ftp').value = settings.ftp; state.lastSent = null; renderWorkout(true); },
+  ftpChanged: () => { $('ftp').value = settings.ftp; state.lastSent = null; state.lastAttemptKey = null; renderWorkout(true); },
   store: { listHistory, putWorkout, deleteWorkout, listPlans, putPlan, deletePlan },
   onPlansChanged: () => applyTodayPlan(),
   onPanelClosed: () => updateReadyBanner(),
@@ -1382,7 +1824,16 @@ $('gpxFile').onchange = async (e) => {
   const file = e.target.files[0];
   e.target.value = '';
   if (!file) return;
-  if (state.ride?.started && !state.ride.finished && !confirm('导入后会切换到新路线并结束当前骑行，继续？')) return;
+  if (state.ride?.started && !state.ride.finished) {
+    const ok = await confirmDialog({
+      title: '导入新路线？',
+      body: '导入后会切换到新路线并结束当前未保存的骑行，确定继续？',
+      okText: '导入并切换',
+      danger: true,
+      iconName: 'upload',
+    });
+    if (!ok) return;
+  }
   setLoading('gpx', `正在解析 ${file.name} 并计算高程…`);
   try {
     const json = await buildRouteFromGpx(await file.text(), { fallbackName: file.name.replace(/\.gpx$/i, ''), demElevation: terrariumSampler() });
@@ -1403,7 +1854,13 @@ $('btnDelRoute').onclick = async () => {
   const entry = state.entry;
   if (!entry?.imported) return;
   const riding = state.ride?.started && !state.ride.finished;
-  if (!confirm(`删除导入的路线“${entry.name}”？删除后无法恢复（已有的骑行记录保留）。${riding ? '\n当前骑行也会结束。' : ''}`)) return;
+  const ok = await confirmDialog({
+    title: `删除导入路线“${entry.name}”？`,
+    body: `删除后无法恢复（已有的骑行记录保留）。${riding ? '\n当前未保存的骑行也会结束。' : ''}`,
+    okText: '删除路线',
+    danger: true,
+  });
+  if (!ok) return;
   await deleteRoute(entry.id);
   log('info', `已删除导入路线 ${entry.name}`);
   settings.routeId = null; saveSettings();
@@ -1426,12 +1883,15 @@ async function renderHistory() {
   hydrateIcons(box);
   const recs = (await listHistory().catch((e) => { log('err', `读取骑行记录失败：${e.message}`); return []; }))
     .sort((a, b) => b.startWall.localeCompare(a.startWall));
-  const bestId = {};
-  for (const r of recs) if (!r.partial && (!bestId[r.routeId] || r.elapsed < bestId[r.routeId].elapsed)) bestId[r.routeId] = r;
+  const bestByRoute = {};
+  for (const r of recs) {
+    const rt = recordRouteElapsed(r);
+    if (rt != null && (!bestByRoute[r.routeId] || rt < bestByRoute[r.routeId].rt)) bestByRoute[r.routeId] = { rec: r, rt };
+  }
   box.innerHTML = recs.length ? recs.map((r) => `<div class="h-item" data-id="${encodeURIComponent(r.id)}">
-      <div class="h-title">${bestId[r.routeId] === r ? '<span class="h-pb" title="个人最好"><span data-icon="trophy" data-size="14"></span></span>' : ''}${escapeHtml(r.routeName)}${r.partial ? ' <span class="tag">提前结束</span>' : ''}</div>
-      <div class="h-acts"><button class="icon-btn" data-h="view" title="查看统计与曲线"><span data-icon="activity" data-size="14"></span></button><button class="icon-btn" data-h="fit" title="导出 FIT">FIT</button><button class="icon-btn" data-h="tcx" title="导出 TCX">TCX</button><button class="icon-btn" data-h="del" title="删除这条记录"><span data-icon="trash" data-size="14"></span></button></div>
-      <div class="h-meta">${new Date(r.startWall).toLocaleString()} · ${fmtTime(r.elapsed)} · ${(r.dist / 1000).toFixed(2)} km · 均功 ${Math.round(r.avgPower || 0)} W · 爬升 ${Math.round(r.gain)} m${r.workout ? ` · <span class="h-wk">${escapeHtml(r.workout.name)}</span>` : ''}</div>
+      <div class="h-title">${bestByRoute[r.routeId]?.rec === r ? '<span class="h-pb" title="个人最好"><span data-icon="trophy" data-size="14"></span></span>' : ''}${escapeHtml(r.routeName)}${r.partial ? ' <span class="tag">提前结束</span>' : ''}</div>
+      <div class="h-acts"><button class="icon-btn" data-h="view" title="查看统计与曲线" aria-label="查看统计与曲线"><span data-icon="activity" data-size="14"></span></button><button class="icon-btn" data-h="fit" title="导出 FIT">FIT</button><button class="icon-btn" data-h="tcx" title="导出 TCX">TCX</button><button class="icon-btn" data-h="del" title="删除这条记录" aria-label="删除这条记录"><span data-icon="trash" data-size="14"></span></button></div>
+      <div class="h-meta">${escapeHtml(new Date(r.startWall).toLocaleString())} · ${fmtTime(r.elapsed)} · ${(r.dist / 1000).toFixed(2)} km · 均功 ${Math.round(r.avgPower || 0)} W · 爬升 ${Math.round(r.gain)} m${r.workout ? ` · <span class="h-wk">${escapeHtml(r.workout.name)}</span>` : ''}</div>
     </div>`).join('') : '<div class="empty">还没有保存过的骑行。骑完路线或点击底栏 ■ 结束并保存后会出现在这里（只存在本机）。</div>';
   hydrateIcons(box);
   box.onclick = async (e) => {
@@ -1441,8 +1901,15 @@ async function renderHistory() {
     const rec = recs.find((r) => r.id === id);
     if (btn.dataset.h === 'view') { $('historyDrawer').classList.remove('open'); showRecord(rec); }
     else if (btn.dataset.h === 'del') {
-      if (!confirm(`删除 ${rec.routeName}（${new Date(rec.startWall).toLocaleString()}）这条记录？删除后无法恢复。`)) return;
+      const ok = await confirmDialog({
+        title: `删除“${rec.routeName}”的这条记录？`,
+        body: `${new Date(rec.startWall).toLocaleString()} 的骑行记录删除后无法恢复。`,
+        okText: '删除记录',
+        danger: true,
+      });
+      if (!ok) return;
       await deleteHistory(id);
+      clearRideLoadCache();
       log('info', `已删除骑行记录：${rec.routeName} ${rec.startWall}`);
       renderHistory();
       training.refresh();
@@ -1455,26 +1922,61 @@ $('btnHistoryClose').onclick = () => { $('historyDrawer').classList.remove('open
 
 $('autoPause').checked = settings.autoPause;
 $('autoPause').onchange = (e) => { settings.autoPause = e.target.checked; saveSettings(); if (state.ride) state.ride.autoPause = settings.autoPause; };
+
+// 骑行中离开页面提醒（网页版生效；桌面版由主进程原生弹窗接管）
+addEventListener('beforeunload', (e) => {
+  if (!window.velorealmDesktop && state.ride?.started && !state.ride.finished) {
+    persist();
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
+// 桌面版自定义协议（velorealm://route/<id>、velorealm://training）
+window.velorealmDesktop?.onDeepLink?.((rawUrl) => {
+  if (!booted) {
+    queuedDeepLink = rawUrl;
+    return;
+  }
+  handleDeepLink(rawUrl);
+});
+
 addEventListener('keydown', (e) => { // 捕获阶段，避免被地图拦截方向键
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
+  if ($('confirmModal')?.open) return; // 原生确认框自行处理 Esc / Enter / Tab
+  if (e.key === 'Escape') {
+    const hadMenu = !!document.querySelector('.menu.open');
+    closeMenus();
+    if (hadMenu) return;
+    if (state.dialogKind === 'welcome' || state.dialogKind === 'ready') { state.guideDismissed = true; showDialog(null); updateReadyBanner(); return; }
+    if (state.dialogKind === 'confirm-finish' || state.dialogKind === 'record') { restoreDialog(); updateReadyBanner(); return; }
+    $('drawer').classList.remove('open');
+    $('historyDrawer').classList.remove('open');
+    training.close();
+    updateReadyBanner();
+    return;
+  }
+  const tag = e.target?.tagName;
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || e.target?.isContentEditable) return;
+  const panelOpen = $('trainPanel').classList.contains('open')
+    || $('drawer').classList.contains('open')
+    || $('historyDrawer').classList.contains('open');
+  if (panelOpen) return;
+  const modalOpen = $('overlay').classList.contains('modal');
+  if (modalOpen && !(state.dialogKind === 'paused' && e.key === ' ')) return;
+  if (e.key === ' ') {
+    if (tag === 'BUTTON' || tag === 'A' || e.target?.getAttribute?.('role') === 'button') return;
+    togglePause();
+    e.preventDefault();
+    return;
+  }
   const sim = state.trainer?.kind === 'sim' ? state.trainer : null;
   if (e.key === 'ArrowUp' && sim) { sim.adjust(e.shiftKey ? 50 : 10); e.preventDefault(); e.stopPropagation(); }
   else if (e.key === 'ArrowDown' && sim) { sim.adjust(e.shiftKey ? -50 : -10); e.preventDefault(); e.stopPropagation(); }
   else if (e.key === '0' && sim) sim.targetWatts = 0;
-  else if (e.key === ' ') { togglePause(); e.preventDefault(); }
   else if (e.key === '-') setDifficulty(settings.difficulty - 10);
   else if (e.key === '=') setDifficulty(settings.difficulty + 10);
   else if (e.key === '[' || e.key === '{') adjustWorkout('down', e.shiftKey ? 5 : 1);
   else if (e.key === ']' || e.key === '}') adjustWorkout('up', e.shiftKey ? 5 : 1);
-  else if (e.key === 'Escape') {
-    closeMenus();
-    $('drawer').classList.remove('open');
-    $('historyDrawer').classList.remove('open');
-    training.close();
-    if (state.dialogKind === 'welcome' || state.dialogKind === 'ready') { state.guideDismissed = true; showDialog(null); }
-    else if (state.dialogKind === 'confirm-finish' || state.dialogKind === 'record') restoreDialog();
-    updateReadyBanner();
-  }
 }, true);
 
 hydrateIcons();
