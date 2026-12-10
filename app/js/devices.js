@@ -1,14 +1,14 @@
-// 设备层：蓝牙 FTMS 骑行台、蓝牙心率带、键盘模拟骑行台。统一事件接口：
-//   'data'   detail: { power, cadence, speedKmh, heartRate? }
+// 设备层：蓝牙 FTMS 骑行台、蓝牙心率带、独立蓝牙功率计（CPS 0x1818）、键盘模拟骑行台。统一事件接口：
+//   'data'   detail: { power?, cadence?, speedKmh?, heartRate? }
 //   'status' detail: { state: 'connecting'|'connected'|'reconnecting'|'disconnected'|'error', text }
 //   'log'    detail: { dir: 'tx'|'rx'|'info'|'err', text }
 import {
-  UUID, OP, encodeRequestControl, encodeStart, encodeSimulation, encodeTargetPower,
-  parseControlResponse, parseFeature, parsePowerRange, parseIndoorBikeData, encodeIndoorBikeData,
-  parseHeartRate, hex,
+  UUID, OP, encodeRequestControl, encodeStart, encodeSimulation, encodeTargetPower, encodeTargetResistance,
+  parseControlResponse, parseFeature, parsePowerRange, parseResistanceRange, parseIndoorBikeData, encodeIndoorBikeData,
+  parseHeartRate, parseCyclingPowerMeasurement, computeCrankCadence, hex,
 } from './ftms-codec.js';
 
-const OP_NAME = { 0x00: '请求控制', 0x05: '目标功率', 0x07: '开始', 0x11: '坡度模拟' };
+const OP_NAME = { 0x00: '请求控制', 0x04: '目标阻力', 0x05: '目标功率', 0x07: '开始', 0x11: '坡度模拟' };
 
 class Device extends EventTarget {
   emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
@@ -17,6 +17,31 @@ class Device extends EventTarget {
 }
 
 export const bluetoothAvailable = () => typeof navigator !== 'undefined' && !!navigator.bluetooth;
+export const rememberedBluetoothAvailable = () => typeof navigator !== 'undefined' && typeof navigator.bluetooth?.getDevices === 'function';
+
+function notifyDesktopChooserRole(role) {
+  try {
+    if (typeof window !== 'undefined') window.velorealmDesktop?.setBluetoothChooserRole?.(role);
+  } catch { /* 非桌面壳环境忽略 */ }
+}
+
+/** 从浏览器已授权蓝牙设备中查找上次记住的设备（需要支持 navigator.bluetooth.getDevices） */
+export async function findRememberedBluetoothDevice(pref) {
+  if (!pref || (!pref.id && !pref.name) || !rememberedBluetoothAvailable()) return null;
+  try {
+    const list = await navigator.bluetooth.getDevices();
+    if (!Array.isArray(list) || !list.length) return null;
+    if (pref.id) {
+      const byId = list.find((d) => d && d.id === pref.id);
+      if (byId) return byId;
+    }
+    if (pref.name) {
+      const byName = list.find((d) => d && d.name === pref.name);
+      if (byName) return byName;
+    }
+  } catch { /* 权限或上下文不支持 getDevices，回退手动选择 */ }
+  return null;
+}
 
 /** 按骑行台上报的 Supported Power Range 裁剪并按步进对齐目标功率 */
 export function clampTargetPower(watts, powerRange) {
@@ -53,6 +78,29 @@ export async function releaseTrainerLoad(trainer, crr, isCurrent) {
   return null;
 }
 
+/** 按骑行台上报的 Supported Resistance Level Range（0x2AD6）裁剪并按步进对齐目标阻力挡 */
+export function clampTargetResistance(level, resistanceRange) {
+  let v = Number(level);
+  if (!Number.isFinite(v)) v = 0;
+  if (!resistanceRange || !(resistanceRange.max > resistanceRange.min)) {
+    return Math.round(Math.max(0, Math.min(100, v)) * 10) / 10;
+  }
+  v = Math.max(resistanceRange.min, Math.min(resistanceRange.max, v));
+  if (resistanceRange.step > 0) {
+    v = resistanceRange.min + Math.round((v - resistanceRange.min) / resistanceRange.step) * resistanceRange.step;
+    v = Math.max(resistanceRange.min, Math.min(resistanceRange.max, v));
+  }
+  return Math.round(v * 10) / 10;
+}
+
+/** 将 UI 阻力百分比（0–100%）映射到骑行台阻力范围 */
+export function percentToResistanceLevel(pct, resistanceRange) {
+  const p = Math.max(0, Math.min(100, Number(pct) || 0));
+  if (!resistanceRange || !(resistanceRange.max > resistanceRange.min)) return Math.round(p);
+  const raw = resistanceRange.min + (p / 100) * (resistanceRange.max - resistanceRange.min);
+  return clampTargetResistance(raw, resistanceRange);
+}
+
 function waitCancelable(ms, signal) {
   return new Promise((resolve) => {
     if (signal?.aborted) { resolve(); return; }
@@ -72,6 +120,7 @@ export class FtmsTrainer extends Device {
     this.pending = null; // { op, resolve, timer }
     this.features = null;
     this.powerRange = null;
+    this.resistanceRange = null;
     this.userDisconnect = false;
     this._ac = null;
     this._devAc = null;
@@ -86,15 +135,8 @@ export class FtmsTrainer extends Device {
     resolve(null);
   }
 
-  async connect() {
-    this.userDisconnect = false;
-    this._devAc?.abort();
-    this._devAc = null;
-    this.status('connecting', '选择骑行台…');
-    this.device = await navigator.bluetooth.requestDevice({
-      filters: [{ services: [UUID.FTMS_SERVICE] }],
-      optionalServices: [UUID.FTMS_SERVICE],
-    });
+  async _attachAndSetup(device) {
+    this.device = device;
     this.name = this.device.name || '骑行台';
     this._devAc = new AbortController();
     this.device.addEventListener('gattserverdisconnected', () => this.onDisconnected(), { signal: this._devAc.signal });
@@ -112,6 +154,36 @@ export class FtmsTrainer extends Device {
     }
   }
 
+  async connect() {
+    this.userDisconnect = false;
+    this._devAc?.abort();
+    this._devAc = null;
+    this.status('connecting', '选择骑行台…');
+    notifyDesktopChooserRole('ftms');
+    const device = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [UUID.FTMS_SERVICE] }],
+      optionalServices: [UUID.FTMS_SERVICE],
+    });
+    await this._attachAndSetup(device);
+  }
+
+  /** 尝试静默自动重连上次保存的骑行台；不可用或失败时返回 false，由调用方优雅回退 */
+  async connectRemembered(pref) {
+    const device = await findRememberedBluetoothDevice(pref);
+    if (!device) return false;
+    this.userDisconnect = false;
+    this._devAc?.abort();
+    this._devAc = null;
+    try {
+      await this._attachAndSetup(device);
+      return true;
+    } catch (e) {
+      this.log('info', `自动重连上次骑行台失败（将回退手动选择）：${e.message}`);
+      this.status('disconnected', '已断开');
+      return false;
+    }
+  }
+
   async setup() {
     this._ac?.abort();
     this._ac = new AbortController();
@@ -124,11 +196,17 @@ export class FtmsTrainer extends Device {
 
     try {
       this.features = parseFeature(await (await svc.getCharacteristic(UUID.FTMS_FEATURE)).readValue());
-      this.log('info', `特性：坡度模拟${this.features.simulation ? '✓' : '✗'} 目标功率${this.features.powerTarget ? '✓' : '✗'} 功率测量${this.features.powerMeasurement ? '✓' : '✗'}`);
+      this.log('info', `特性：坡度模拟${this.features.simulation ? '✓' : '✗'} 目标功率${this.features.powerTarget ? '✓' : '✗'} 阻力挡${this.features.resistanceTarget ? '✓' : '✗'} 功率测量${this.features.powerMeasurement ? '✓' : '✗'}`);
     } catch (e) { this.log('err', `读取特性失败：${e.message}`); }
     try {
       this.powerRange = parsePowerRange(await (await svc.getCharacteristic(UUID.SUPPORTED_POWER)).readValue());
       this.log('info', `功率范围 ${this.powerRange.min}–${this.powerRange.max} W${this.powerRange.step > 1 ? `（步进 ${this.powerRange.step} W）` : ''}`);
+    } catch { /* 可选特征 */ }
+    try {
+      this.resistanceRange = parseResistanceRange(await (await svc.getCharacteristic(UUID.SUPPORTED_RESISTANCE)).readValue());
+      if (this.resistanceRange) {
+        this.log('info', `阻力范围 ${this.resistanceRange.min}–${this.resistanceRange.max}（步进 ${this.resistanceRange.step}）`);
+      }
     } catch { /* 可选特征 */ }
 
     this.cp.addEventListener('characteristicvaluechanged', (e) => this.onControlResponse(e.target.value), { signal });
@@ -196,6 +274,14 @@ export class FtmsTrainer extends Device {
     }
   }
 
+  supports(mode) {
+    if (!this.features) return true;
+    if (mode === 'sim') return !!this.features.simulation;
+    if (mode === 'erg') return !!this.features.powerTarget;
+    if (mode === 'res') return !!this.features.resistanceTarget;
+    return false;
+  }
+
   setSimulation(params) {
     if (this.features && !this.features.simulation) return Promise.resolve(null);
     return this.command(encodeSimulation(params));
@@ -204,6 +290,11 @@ export class FtmsTrainer extends Device {
     if (this.features && !this.features.powerTarget) return Promise.resolve(null);
     const clamped = clampTargetPower(watts, this.powerRange);
     return this.command(encodeTargetPower(clamped));
+  }
+  setTargetResistance(level) {
+    if (this.features && !this.features.resistanceTarget) return Promise.resolve(null);
+    const clamped = clampTargetResistance(level, this.resistanceRange);
+    return this.command(encodeTargetResistance(clamped));
   }
 
   async onDisconnected() {
@@ -258,12 +349,8 @@ export class HeartRateMonitor extends Device {
     this._devAc = null;
     this._reconnecting = false;
   }
-  async connect() {
-    this.userDisconnect = false;
-    this._devAc?.abort();
-    this._devAc = null;
-    this.status('connecting', '选择心率带…');
-    this.device = await navigator.bluetooth.requestDevice({ filters: [{ services: [UUID.HR_SERVICE] }] });
+  async _attachAndSetup(device) {
+    this.device = device;
     this.name = this.device.name || '心率带';
     this._devAc = new AbortController();
     this.device.addEventListener('gattserverdisconnected', () => this.onDisconnected(), { signal: this._devAc.signal });
@@ -276,6 +363,30 @@ export class HeartRateMonitor extends Device {
       this._devAc = null;
       try { if (this.device?.gatt?.connected) this.device.gatt.disconnect(); } catch { /* ignore */ }
       throw e;
+    }
+  }
+  async connect() {
+    this.userDisconnect = false;
+    this._devAc?.abort();
+    this._devAc = null;
+    this.status('connecting', '选择心率带…');
+    notifyDesktopChooserRole('hr');
+    const device = await navigator.bluetooth.requestDevice({ filters: [{ services: [UUID.HR_SERVICE] }] });
+    await this._attachAndSetup(device);
+  }
+  async connectRemembered(pref) {
+    const device = await findRememberedBluetoothDevice(pref);
+    if (!device) return false;
+    this.userDisconnect = false;
+    this._devAc?.abort();
+    this._devAc = null;
+    try {
+      await this._attachAndSetup(device);
+      return true;
+    } catch (e) {
+      this.log('info', `自动重连上次心率带失败：${e.message}`);
+      this.status('disconnected', '已断开');
+      return false;
     }
   }
   async setup() {
@@ -329,6 +440,141 @@ export class HeartRateMonitor extends Device {
   }
 }
 
+/** 独立蓝牙功率计（Cycling Power Service 0x1818 / 0x2A63；支持瞬时功率与可选曲柄踏频推算） */
+export class CyclingPowerMeter extends Device {
+  constructor() {
+    super();
+    this.kind = 'pm';
+    this.state = 'disconnected';
+    this.userDisconnect = false;
+    this._ac = null;
+    this._devAc = null;
+    this._reconnecting = false;
+    this._lastCrank = null;
+    this._lastCrankChangedAt = 0;
+    this._lastCadence = null;
+  }
+  async _attachAndSetup(device) {
+    this.device = device;
+    this.name = this.device.name || '功率计';
+    this._devAc = new AbortController();
+    this.device.addEventListener('gattserverdisconnected', () => this.onDisconnected(), { signal: this._devAc.signal });
+    try {
+      await this.setup();
+    } catch (e) {
+      this.userDisconnect = true;
+      this._ac?.abort();
+      this._devAc?.abort();
+      this._devAc = null;
+      try { if (this.device?.gatt?.connected) this.device.gatt.disconnect(); } catch { /* ignore */ }
+      throw e;
+    }
+  }
+  async connect() {
+    this.userDisconnect = false;
+    this._devAc?.abort();
+    this._devAc = null;
+    this.status('connecting', '选择功率计…');
+    notifyDesktopChooserRole('pm');
+    const device = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [UUID.CPS_SERVICE] }],
+      optionalServices: [UUID.CPS_SERVICE],
+    });
+    await this._attachAndSetup(device);
+  }
+  async connectRemembered(pref) {
+    const device = await findRememberedBluetoothDevice(pref);
+    if (!device) return false;
+    this.userDisconnect = false;
+    this._devAc?.abort();
+    this._devAc = null;
+    try {
+      await this._attachAndSetup(device);
+      return true;
+    } catch (e) {
+      this.log('info', `自动重连上次功率计失败：${e.message}`);
+      this.status('disconnected', '已断开');
+      return false;
+    }
+  }
+  async setup() {
+    this._ac?.abort();
+    this._ac = new AbortController();
+    this._lastCrank = null;
+    this._lastCrankChangedAt = 0;
+    this._lastCadence = null;
+    const { signal } = this._ac;
+    this.status('connecting', `连接 ${this.name}…`);
+    const svc = await (await this.device.gatt.connect()).getPrimaryService(UUID.CPS_SERVICE);
+    const ch = await svc.getCharacteristic(UUID.CPS_MEASUREMENT);
+    ch.addEventListener('characteristicvaluechanged', (e) => {
+      try {
+        const d = parseCyclingPowerMeasurement(e.target.value);
+        if (!d) return;
+        const now = Date.now();
+        const out = { power: Math.max(0, d.power) };
+        if (d.crankRevs != null && d.crankEventTime != null) {
+          if (this._lastCrank) {
+            const rpm = computeCrankCadence(this._lastCrank, d);
+            if (rpm != null) {
+              this._lastCadence = rpm;
+              this._lastCrankChangedAt = now;
+              out.cadence = rpm;
+            } else if (now - this._lastCrankChangedAt >= 2500) {
+              this._lastCadence = 0;
+              out.cadence = 0;
+            } else if (this._lastCadence != null) {
+              out.cadence = this._lastCadence;
+            }
+          } else {
+            this._lastCrankChangedAt = now;
+          }
+          this._lastCrank = { crankRevs: d.crankRevs, crankEventTime: d.crankEventTime };
+        }
+        this.emit('data', out);
+      } catch (err) {
+        this.log('err', `解析功率计数据失败：${err.message}`);
+      }
+    }, { signal });
+    await ch.startNotifications();
+    this.status('connected', this.name);
+  }
+  async onDisconnected() {
+    this._ac?.abort();
+    const devSignal = this._devAc?.signal;
+    if (this.userDisconnect || !devSignal || devSignal.aborted) {
+      this._devAc?.abort();
+      this._devAc = null;
+      this.status('disconnected', '已断开');
+      return;
+    }
+    if (this._reconnecting) return;
+    this._reconnecting = true;
+    try {
+      for (let i = 1; i <= 5; i++) {
+        this.status('reconnecting', `功率计中断，重连第 ${i} 次…`);
+        await waitCancelable(1000 * i, devSignal);
+        if (this.userDisconnect || !devSignal || devSignal.aborted) { this.status('disconnected', '已断开'); return; }
+        try { await this.setup(); return; } catch (e) { this.log('err', `功率计重连失败：${e.message}`); }
+        if (this.userDisconnect || !devSignal || devSignal.aborted) { this.status('disconnected', '已断开'); return; }
+      }
+      this._devAc?.abort();
+      this._devAc = null;
+      this.status('disconnected', '功率计重连失败');
+    } finally {
+      this._reconnecting = false;
+    }
+  }
+  disconnect() {
+    this.userDisconnect = true;
+    this._ac?.abort();
+    this._devAc?.abort();
+    this._devAc = null;
+    this.device?.gatt?.connected && this.device.gatt.disconnect();
+    this.status('disconnected', '已断开');
+  }
+}
+
 /**
  * 键盘模拟骑行台：骑手按设定功率输出（↑↓ 调节），踏频随坡度变化。
  * 收到的控制指令同样经过编码，并在日志中显示字节，便于对照真机。
@@ -341,8 +587,10 @@ export class SimulatedTrainer extends Device {
     this.state = 'disconnected';
     this.targetWatts = 200;
     this.grade = 0;
+    this.resistanceLevel = 0;
     this.speedKmh = 0;
   }
+  supports() { return true; }
   async connect() {
     this.status('connected', this.name);
     this.log('info', '模拟器已启动：↑/↓ 调整功率 ±10 W（Shift ±50 W），0 停止踩踏');
@@ -362,5 +610,10 @@ export class SimulatedTrainer extends Device {
     return Promise.resolve({ ok: true });
   }
   setTargetPower(watts) { this.targetWatts = watts; this.log('tx', `目标功率  ${hex(encodeTargetPower(watts))}`); return Promise.resolve({ ok: true }); }
+  setTargetResistance(level) {
+    this.resistanceLevel = clampTargetResistance(level, null);
+    this.log('tx', `目标阻力  ${hex(encodeTargetResistance(this.resistanceLevel))}`);
+    return Promise.resolve({ ok: true });
+  }
   disconnect() { clearInterval(this.timer); this.status('disconnected', '已停止'); }
 }

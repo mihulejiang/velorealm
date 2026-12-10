@@ -60,21 +60,45 @@ export function isPlanRideCompleted(rec, plannedSec = null) {
 export function planWeek({ monday, plans, rides, library, ftpHistory, ftp }) {
   const dates = weekDays(monday);
   const totals = { plannedSec: 0, plannedTss: 0, doneSec: 0, doneTss: 0, plannedN: 0, doneN: 0 };
+  const ridesById = new Map((rides || []).map((r) => [r.id, r]));
+  const weekDates = new Set(dates);
+  const manuallyUsed = new Set();
+  for (const p of plans || []) {
+    if (weekDates.has(p.date) && !p.skipped && p.linkedRideId && ridesById.has(p.linkedRideId)) {
+      manuallyUsed.add(p.linkedRideId);
+    }
+  }
   const days = dates.map((date) => {
     const dayFtp = ftpOn(ftpHistory, date, ftp);
-    const dayRides = rides.filter((r) => rideDate(r) === date).sort((a, b) => a.startWall.localeCompare(b.startWall));
+    const dayRides = (rides || []).filter((r) => rideDate(r) === date).sort((a, b) => a.startWall.localeCompare(b.startWall));
     const used = new Set();
-    const items = plans.filter((p) => p.date === date).sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.id.localeCompare(b.id)).map((plan) => {
+    const items = (plans || []).filter((p) => p.date === date).sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.id.localeCompare(b.id)).map((plan) => {
       const workout = findWorkout(plan.workoutId, library);
       const est = workout ? estimateWorkout(workout, dayFtp) : null;
-      const ride = dayRides.find((r) => !used.has(r.id) && r.workout?.id === plan.workoutId && isPlanRideCompleted(r, est?.total)) || null;
-      if (ride) used.add(ride.id);
+      if (plan.skipped) {
+        return { plan, workout, est, ride: null, load: null, skipped: true, linked: false, makeup: false };
+      }
+      let ride = null;
+      let linked = false;
+      let makeup = false;
+      if (plan.linkedRideId && ridesById.has(plan.linkedRideId)) {
+        ride = ridesById.get(plan.linkedRideId);
+        linked = true;
+        if (rideDate(ride) === date) used.add(ride.id);
+        else makeup = true;
+      } else {
+        ride = dayRides.find((r) => !used.has(r.id) && !manuallyUsed.has(r.id) && r.workout?.id === plan.workoutId && isPlanRideCompleted(r, est?.total)) || null;
+        if (ride) used.add(ride.id);
+      }
       totals.plannedN++;
       if (est) { totals.plannedSec += est.total; totals.plannedTss += est.tss || 0; }
-      return { plan, workout, est, ride, load: ride ? rideLoad(ride, dayFtp) : null };
+      return { plan, workout, est, ride, load: ride ? rideLoad(ride, dayFtp) : null, skipped: false, linked, makeup };
     });
     const extra = dayRides.filter((r) => !used.has(r.id)).map((ride) => ({ ride, load: rideLoad(ride, dayFtp) }));
-    for (const x of [...items.filter((i) => i.ride), ...extra]) {
+    const countedRideIds = new Set();
+    for (const x of [...items.filter((i) => i.ride && !i.makeup), ...extra]) {
+      if (countedRideIds.has(x.ride.id)) continue;
+      countedRideIds.add(x.ride.id);
       totals.doneN++;
       totals.doneSec += x.load.sec;
       totals.doneTss += x.load.tss || 0;
@@ -84,10 +108,11 @@ export function planWeek({ monday, plans, rides, library, ftpHistory, ftp }) {
   return { days, totals };
 }
 
-/** 某天待完成的第一个计划（用于出发前默认选中）；没有时返回 null */
+/** 某天待完成的第一个计划（用于出发前默认选中）；跳过或已关联骑行的计划不视为待完成 */
 export function pendingPlanFor(date, plans, rides, library) {
+  const ridesById = new Map((rides || []).map((r) => [r.id, r]));
   const done = new Set(
-    rides
+    (rides || [])
       .filter((r) => {
         if (rideDate(r) !== date || !r.workout?.id) return false;
         const w = findWorkout(r.workout.id, library);
@@ -96,7 +121,12 @@ export function pendingPlanFor(date, plans, rides, library) {
       })
       .map((r) => r.workout.id),
   );
-  return plans.filter((p) => p.date === date).find((p) => findWorkout(p.workoutId, library) && !done.has(p.workoutId)) || null;
+  return (plans || [])
+    .filter((p) => p.date === date && !p.skipped)
+    .find((p) => {
+      if (p.linkedRideId && ridesById.has(p.linkedRideId)) return false;
+      return findWorkout(p.workoutId, library) && !done.has(p.workoutId);
+    }) || null;
 }
 
 export const newPlanId = (now = Date.now()) => `p-${now.toString(36)}-${Math.floor(Math.random() * 1e4).toString(36)}`;

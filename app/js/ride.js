@@ -184,11 +184,70 @@ export function aheadGrades(route, dist, continueAfterEnd = false, count = 10, s
   return out;
 }
 
-/** ERG 防锁死保护（螺旋死锁）：暂停、自动暂停、未出发、数据超时或踏频归零超 3 s 时暂缓下发目标功率 */
-export function shouldSuspendErg({ paused = false, autoPaused = false, started = false, dataAgeMs = 0, zeroCadenceMs = 0 } = {}) {
+/** 判断当前是否处于 ERG 低踏频螺旋死锁风险态（高目标功率下踏频持续过低且输出明显掉出目标） */
+export function isErgLowCadenceSpiral({
+  cadence = null,
+  power = null,
+  targetWatts = 0,
+  lowCadenceRpm = 42,
+  highTargetWatts = 120,
+  powerDeficitRatio = 0.75,
+} = {}) {
+  if (!(targetWatts >= highTargetWatts)) return false;
+  if (!(cadence > 0 && cadence < lowCadenceRpm)) return false;
+  if (power == null) return true;
+  return power < targetWatts * powerDeficitRatio;
+}
+
+/**
+ * ERG 防锁死保护（螺旋死锁）：
+ * - 暂停、自动暂停、未出发、数据超时或踏频归零超 3 s 时卸力保护；
+ * - 目标功率较高且持续超低踏频（默认 < 42 rpm 且实际功率低于目标 75%）满 5 s 时触发卸力保护。
+ */
+export function shouldSuspendErg({
+  paused = false,
+  autoPaused = false,
+  started = false,
+  dataAgeMs = 0,
+  zeroCadenceMs = 0,
+  lowCadenceMs = 0,
+  targetWatts = 0,
+  power = null,
+  cadence = null,
+  lowCadenceRpm = 42,
+  lowCadenceTriggerMs = 5000,
+  highTargetWatts = 120,
+  powerDeficitRatio = 0.75,
+} = {}) {
   if (paused || autoPaused || !started) return true;
   if (dataAgeMs > 3000 || zeroCadenceMs > 3000) return true;
+  if (lowCadenceMs >= lowCadenceTriggerMs) {
+    if (targetWatts > 0) {
+      if (isErgLowCadenceSpiral({ cadence, power, targetWatts, lowCadenceRpm, highTargetWatts, powerDeficitRatio })) return true;
+    } else if (cadence == null || (cadence > 0 && cadence < lowCadenceRpm)) {
+      return true;
+    }
+  }
   return false;
+}
+
+/** ERG 恢复软斜坡起始功率：从较低基线拉起，避免解除暂停/卸力后瞬间砸回 100% 目标瓦数 */
+export function ergRampStartWatts(currentPower, targetWatts) {
+  const tgt = Math.max(0, Math.round(Number(targetWatts) || 0));
+  const cur = Math.max(0, Number(currentPower) || 0);
+  return Math.min(tgt, Math.round(Math.max(60, Math.min(cur, tgt * 0.5))));
+}
+
+/** 计算 ERG 软斜坡恢复（默认 4 s 线性拉升）在 elapsedMs 时的目标功率 */
+export function computeErgRampTarget({ targetWatts, startWatts, elapsedMs = 0, rampMs = 4000 } = {}) {
+  const tgt = Math.max(0, Math.round(Number(targetWatts) || 0));
+  const base = Math.min(tgt, Math.max(0, Math.round(Number(startWatts) || 0)));
+  if (!(rampMs > 0) || elapsedMs >= rampMs || base >= tgt) {
+    return { watts: tgt, ramping: false, progress: 1 };
+  }
+  const progress = Math.max(0, Math.min(1, elapsedMs / rampMs));
+  const watts = Math.round(base + (tgt - base) * progress);
+  return { watts, ramping: true, progress };
 }
 
 const escapeXml = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c]);
@@ -201,6 +260,7 @@ export class Ride {
     this.speed = 0; // m/s
     this.moving = 0; // 移动时间 s
     this.elapsed = 0;
+    this.wallElapsed = 0; // 含自动暂停/手动暂停在内的挂钟总耗时 s
     this.started = false;
     this.finished = false;
     this.routeCompleted = false; // 是否已至少骑完一次路线
@@ -209,9 +269,12 @@ export class Ride {
     this.continueAfterEnd = false; // 课表未结束时，到达路线终点不强制完赛而是无缝续骑
     this.eleGain = 0; // 累计爬升（含续骑阶段）
     this.startWall = null;
+    this.endWall = null;
     this.samples = [];
     this.nextSampleAt = 0;
     this.segmentTimes = {}; // id -> { start, end }
+    this.lapIndex = 0;
+    this.lapMarks = []; // 手动记圈分界：{ lap, startT, t, startD, d, dur, dist }
     this.input = { power: 0, cadence: 0, heartRate: null };
     this.energyJ = 0;
     this.autoPause = true; // 不踩且几乎停下时停表、不记录
@@ -233,10 +296,12 @@ export class Ride {
     if (this.autoPause && !(power > 0) && this.speed < AUTO_PAUSE_SPEED) {
       this.speed = 0;
       this.autoPaused = true;
+      this.wallElapsed += dt;
       return;
     }
     this.autoPaused = false;
     this.elapsed += dt;
+    this.wallElapsed += dt;
     const pos = this.route.atTrack(this.dist);
     this.speed = step(this.speed, power, pos.grade, pos.ele, dt, this.rider);
     const prev = this.dist;
@@ -274,6 +339,38 @@ export class Ride {
     }
   }
 
+  /** 手动暂停期间累计挂钟耗时，使导出 FIT 的 total_elapsed_time 准确区别于 total_timer_time */
+  addPauseTime(dt) {
+    if (!this.started || this.finished || !(dt > 0)) return;
+    this.wallElapsed += dt;
+  }
+
+  /** 手动记圈：记录当前分圈并递增圈序号（供非课表/课表骑行导出多条 FIT lap 与 TCX Lap） */
+  lap() {
+    if (!this.started || this.finished) return null;
+    const prev = this.lapMarks.at(-1);
+    const startT = prev ? prev.t : 0;
+    const startD = prev ? prev.d : 0;
+    const dur = this.elapsed - startT;
+    if (dur < 1) return null;
+    const idx = this.lapIndex;
+    const lapPts = this.samples.filter((s) => (s.lap ?? 0) === idx);
+    const avgPower = lapPts.length ? lapPts.reduce((a, s) => a + Math.max(0, s.power || 0), 0) / lapPts.length : Math.max(0, this.input.power || 0);
+    const mark = {
+      lap: idx + 1,
+      startT,
+      t: this.elapsed,
+      startD,
+      d: this.dist,
+      dur,
+      dist: Math.max(0, this.dist - startD),
+      avgPower: Math.round(avgPower),
+    };
+    this.lapMarks.push(mark);
+    this.lapIndex += 1;
+    return mark;
+  }
+
   /** 主动提前结束骑行（中途保存），确保末尾有最新记录点 */
   finishNow() {
     if (!this.started || this.finished) return false;
@@ -298,6 +395,7 @@ export class Ride {
       hr: this.input.heartRate ?? null,
       speed: this.speed,
       ...(tg ? { st: tg.st, tw: tg.tw } : {}),
+      ...(this.lapIndex > 0 ? { lap: this.lapIndex } : {}),
     };
     if (replaceSameSec && this.samples.length && this.samples.at(-1).t === item.t) {
       this.samples[this.samples.length - 1] = item;
@@ -319,9 +417,11 @@ export class Ride {
     return {
       v: 1, routeId: this.route.id, savedAt: Date.now(),
       rider: this.rider, dist: this.dist, speed: this.speed, moving: this.moving, elapsed: this.elapsed,
+      wallElapsed: Math.max(this.elapsed, this.wallElapsed || 0),
       started: this.started, finished: this.finished, routeCompleted: this.routeCompleted,
       routeFinishElapsed: this.routeFinishElapsed, extended: this.extended, eleGain: this.eleGain,
       startWall: this.startWall?.toISOString() ?? null,
+      lapIndex: this.lapIndex, lapMarks: this.lapMarks,
       samples: this.samples, nextSampleAt: this.nextSampleAt, segmentTimes: this.segmentTimes, energyJ: this.energyJ,
     };
   }
@@ -331,6 +431,9 @@ export class Ride {
     if (!Number.isFinite(snap.dist) || !Number.isFinite(snap.elapsed) || !Array.isArray(snap.samples)) throw new Error('快照数据损坏');
     const ride = new Ride(route, snap.rider);
     for (const k of ['dist', 'speed', 'moving', 'elapsed', 'started', 'finished', 'samples', 'nextSampleAt', 'segmentTimes', 'energyJ']) ride[k] = snap[k];
+    ride.wallElapsed = Number.isFinite(snap.wallElapsed) ? Math.max(ride.elapsed, snap.wallElapsed) : ride.elapsed;
+    ride.lapIndex = Number.isInteger(snap.lapIndex) && snap.lapIndex >= 0 ? snap.lapIndex : 0;
+    ride.lapMarks = Array.isArray(snap.lapMarks) ? snap.lapMarks.slice() : [];
     ride.routeCompleted = !!snap.routeCompleted || ride.dist >= route.length;
     ride.extended = !!snap.extended || (ride.routeCompleted && ride.dist > route.length);
     ride.routeFinishElapsed = Number.isFinite(snap.routeFinishElapsed)
@@ -347,28 +450,50 @@ export class Ride {
     return ride;
   }
 
-  /** 导出 TCX（Strava/Garmin 可导入，含功率扩展） */
+  /** 导出 TCX（Strava/Garmin 可导入，含功率扩展与多圈支持） */
   toTcx() {
     const t0 = this.startWall ?? new Date();
     const iso = (s) => new Date(t0.getTime() + s * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
-    const pts = this.samples.map((s) => [
-      '<Trackpoint>',
-      `<Time>${iso(s.t)}</Time>`,
-      `<Position><LatitudeDegrees>${s.lat.toFixed(7)}</LatitudeDegrees><LongitudeDegrees>${s.lon.toFixed(7)}</LongitudeDegrees></Position>`,
-      `<AltitudeMeters>${s.ele.toFixed(1)}</AltitudeMeters>`,
-      `<DistanceMeters>${s.d.toFixed(1)}</DistanceMeters>`,
-      s.hr ? `<HeartRateBpm><Value>${s.hr}</Value></HeartRateBpm>` : '',
-      `<Cadence>${s.cadence}</Cadence>`,
-      `<Extensions><ns3:TPX><ns3:Speed>${s.speed.toFixed(2)}</ns3:Speed><ns3:Watts>${s.power}</ns3:Watts></ns3:TPX></Extensions>`,
-      '</Trackpoint>',
-    ].join('')).join('\n');
+    const hasManualLaps = this.samples.some((s) => (s.lap ?? 0) > 0);
+    const groups = [];
+    if (hasManualLaps) {
+      for (const s of this.samples) {
+        const lap = s.lap ?? 0;
+        if (!groups.length || groups.at(-1).lap !== lap) groups.push({ lap, pts: [] });
+        groups.at(-1).pts.push(s);
+      }
+    } else {
+      groups.push({ lap: 0, pts: this.samples });
+    }
+    let startT = 0, startD = 0;
+    const lapXml = groups.map((g, k) => {
+      const nextFirst = groups[k + 1]?.pts[0];
+      const endT = Math.max(startT, nextFirst ? nextFirst.t : this.elapsed);
+      const endD = Math.max(startD, nextFirst ? nextFirst.d : this.dist);
+      const lapSec = groups.length === 1 ? this.elapsed : Math.max(0, endT - startT);
+      const lapDist = groups.length === 1 ? this.dist : Math.max(0, endD - startD);
+      const avgP = g.pts.length ? g.pts.reduce((a, p) => a + Math.max(0, p.power || 0), 0) / g.pts.length : 0;
+      const calories = groups.length === 1 ? Math.round(this.energyJ / 4184 / 0.24) : Math.round((avgP * lapSec) / 4184 / 0.24);
+      const lapStartIso = iso(startT);
+      const pts = g.pts.map((s) => [
+        '<Trackpoint>',
+        `<Time>${iso(s.t)}</Time>`,
+        `<Position><LatitudeDegrees>${s.lat.toFixed(7)}</LatitudeDegrees><LongitudeDegrees>${s.lon.toFixed(7)}</LongitudeDegrees></Position>`,
+        `<AltitudeMeters>${s.ele.toFixed(1)}</AltitudeMeters>`,
+        `<DistanceMeters>${s.d.toFixed(1)}</DistanceMeters>`,
+        s.hr ? `<HeartRateBpm><Value>${s.hr}</Value></HeartRateBpm>` : '',
+        `<Cadence>${s.cadence}</Cadence>`,
+        `<Extensions><ns3:TPX><ns3:Speed>${s.speed.toFixed(2)}</ns3:Speed><ns3:Watts>${s.power}</ns3:Watts></ns3:TPX></Extensions>`,
+        '</Trackpoint>',
+      ].join('')).join('\n');
+      startT = endT;
+      startD = endD;
+      return `<Lap StartTime="${lapStartIso}"><TotalTimeSeconds>${lapSec.toFixed(1)}</TotalTimeSeconds><DistanceMeters>${lapDist.toFixed(1)}</DistanceMeters><Calories>${calories}</Calories><Intensity>Active</Intensity><TriggerMethod>Manual</TriggerMethod>\n<Track>\n${pts}\n</Track></Lap>`;
+    }).join('\n');
     return `<?xml version="1.0" encoding="UTF-8"?>
 <TrainingCenterDatabase xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2" xmlns:ns3="http://www.garmin.com/xmlschemas/ActivityExtension/v2">
 <Activities><Activity Sport="Biking"><Id>${iso(0)}</Id>
-<Lap StartTime="${iso(0)}"><TotalTimeSeconds>${this.elapsed.toFixed(1)}</TotalTimeSeconds><DistanceMeters>${this.dist.toFixed(1)}</DistanceMeters><Calories>${Math.round(this.energyJ / 4184 / 0.24)}</Calories><Intensity>Active</Intensity><TriggerMethod>Manual</TriggerMethod>
-<Track>
-${pts}
-</Track></Lap>
+${lapXml}
 <Notes>VeloRealm 虚拟骑行：${escapeXml(this.route.name)}</Notes>
 </Activity></Activities></TrainingCenterDatabase>`;
   }

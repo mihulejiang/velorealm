@@ -32,6 +32,7 @@
   <span class="divider"></span>
   <button class="pill device" id="btnTrainer" title="连接蓝牙 FTMS 骑行台"><span class="status-dot"></span><span class="dev-ic" data-icon="bluetooth"></span><span class="lbl">骑行台</span></button>
   <button class="pill device" id="btnHr" title="连接蓝牙心率带"><span class="status-dot"></span><span class="dev-ic" data-icon="heart"></span><span class="lbl">心率带</span></button>
+  <button class="pill device" id="btnPm" title="连接独立蓝牙功率计（作为主功率源，保留骑行台控阻）"><span class="status-dot"></span><span class="dev-ic" data-icon="gauge"></span><span class="lbl">功率计</span></button>
   <button class="pill device" id="btnSim" title="没有骑行台时用键盘模拟"><span class="status-dot"></span><span class="dev-ic" data-icon="keyboard"></span><span class="lbl">键盘模拟</span></button>
 </header>
 
@@ -75,11 +76,14 @@
         <label class="row" title="3 秒滑动平均可消除功率个位剧烈跳动；底层物理与导出文件仍记录真实瞬时功率"><span>功率 3 秒平滑</span><input id="powerSmooth" type="checkbox" checked></label>
         <label class="row" title="训练课表换段前 3-2-1 倒计时与换步提示音"><span>换段提示音</span><input id="audioOn" type="checkbox" checked></label>
         <label class="row"><span>自动暂停（停踩且停下时停表）</span><input id="autoPause" type="checkbox" checked></label>
-        <label class="row"><span>幽灵骑手（个人最好）</span><input id="ghostOn" type="checkbox" checked></label>
+        <label class="row"><span>领骑员 / 幽灵</span><select id="pacerMode" class="select-input compact-sel" aria-label="选择领骑员模式"><option value="off">关闭</option><option value="pb">本路线 PB 幽灵</option><option value="wkg">目标 W/kg 领骑</option></select></label>
+        <label class="row" id="pacerWkgRow" hidden><span>领骑配速 <small id="pacerWattsHint">175 W</small></span><span class="num-input"><input id="pacerWkg" type="number" min="0.5" max="8" step="0.1" value="2.5"><em>W/kg</em></span></label>
       </div>
-      <button class="menu-item" id="btnImport" title="GPX 自带高程时直接使用，否则取地形数据；在本机浏览器里处理，不上传"><span data-icon="upload"></span>导入 GPX 路线…</button>
+      <button class="menu-item" id="btnImport" title="支持 GPX / TCX / FIT，可选强制 DEM 地形高程；全部在本机处理不上传"><span data-icon="upload"></span>导入路线（GPX / TCX / FIT）…</button>
+      <button class="menu-item" id="btnRenameRoute" hidden><span data-icon="pencil"></span>重命名导入路线…</button>
+      <button class="menu-item" id="btnReverseRoute" hidden><span data-icon="arrow-left-right"></span>反向骑行路线…</button>
       <button class="menu-item" id="btnDelRoute" hidden><span data-icon="trash"></span>删除这条导入路线</button>
-      <input type="file" id="gpxFile" accept=".gpx,application/gpx+xml" hidden>
+      <input type="file" id="gpxFile" accept=".gpx,.tcx,.fit,application/gpx+xml,application/vnd.garmin.tcx+xml,application/vnd.ant.fit" hidden>
       <input type="file" id="backupFile" accept=".json,application/json" hidden>
       <button class="menu-item" id="btnBackup" title="导出或恢复本机全部设置、课表、计划、骑行记录和路线"><span data-icon="download"></span>数据备份与迁移…</button>
       <button class="menu-item" id="btnLog"><span data-icon="terminal"></span>设备日志</button>
@@ -114,6 +118,7 @@
     <div class="wk-head"><span class="eyebrow"><span data-icon="dumbbell" data-size="12"></span><span id="wkName"></span></span><span class="eyebrow" id="wkLeft"></span></div>
     <div class="wk-main"><span class="wk-target"><b id="wkTarget">--</b><em id="wkTargetLbl">W 目标</em></span><span class="wk-step" id="wkStep"></span></div>
     <div class="wk-sub"><span id="wkStepAvg"></span><span class="wk-cad" id="wkCad"></span></div>
+    <div class="wk-cue" id="wkCue" hidden></div>
     <div class="wk-strip" id="wkStrip"></div>
     <div class="wk-next" id="wkNext"></div>
     <div class="wk-ctrl" id="wkCtrl">
@@ -138,15 +143,27 @@
   </div>
 </section>
 
-<!-- 右：坡度 -->
+<!-- 右：坡度与骑行台控制 -->
 <section class="card grade glass" id="gradeCard">
   <div class="card-head">
     <span class="eyebrow">坡度</span>
-    <span class="erg-badge" id="ergBadge" title="当前由 ERG 锁定目标功率，路线坡度只影响虚拟车速">ERG 控功中</span>
+    <span class="erg-badge" id="ergBadge" title="当前骑行台阻力/控功状态">ERG 控功中</span>
   </div>
   <div class="hero"><span id="gNow">0.0</span><span class="unit">%</span></div>
   <div class="sub" id="gradeSubSim">骑行台 <b id="gSent">--</b><span class="unit">%</span><span class="sep">·</span>难度 <b id="gDiff">50</b><span class="unit">%</span></div>
   <div class="sub erg-note" id="gradeSubErg" hidden>骑行台锁目标功率 · 坡度仅影响车速</div>
+  <div class="ctrl-mode-bar">
+    <div class="segmented" id="ctrlMode" role="radiogroup" aria-label="骑行台控制模式">
+      <button data-cm="sim" role="radio" aria-checked="true" class="active" title="按路线坡度给阻力（FTMS 0x11）">坡度</button>
+      <button data-cm="erg" role="radio" aria-checked="false" title="锁定目标功率（FTMS 0x05）">ERG</button>
+      <button data-cm="res" role="radio" aria-checked="false" title="固定阻力挡 0–100%（FTMS 0x04）">阻力</button>
+    </div>
+    <div class="ctrl-adjust" id="ctrlAdjust" hidden>
+      <button class="mini" id="btnCtrlDown" title="降低（阻力模式下 - / , 调低）" aria-label="降低阻力或目标功率"><span data-icon="minus" data-size="13"></span></button>
+      <b id="ctrlVal">30%</b>
+      <button class="mini" id="btnCtrlUp" title="提高（阻力模式下 = / . 调高）" aria-label="提高阻力或目标功率"><span data-icon="plus" data-size="13"></span></button>
+    </div>
+  </div>
   <div class="ahead">
     <div class="ahead-head"><span class="eyebrow">前方 1 km</span><span class="eyebrow" id="aheadAvg"></span></div>
     <div class="bars" id="aheadBars"></div>
@@ -154,7 +171,7 @@
   <div class="remain">
     <div><span class="eyebrow" id="rKmLbl">剩余</span><span><b id="rKm">0.00</b><em>km</em></span></div>
     <div><span class="eyebrow">剩余爬升</span><span><b id="rUp">0</b><em>m</em></span></div>
-    <div class="ghost-row" id="ghostRow" title="与个人最好同一位置的用时差"><span class="eyebrow"><span data-icon="ghost" data-size="12"></span>对比最好</span><span><b id="ghostGap">--</b></span></div>
+    <div class="ghost-row" id="ghostRow" title="与领骑员/个人最好同一位置的用时差"><span class="eyebrow"><span data-icon="ghost" data-size="12"></span><span id="ghostLbl">对比最好</span></span><span><b id="ghostGap">--</b></span></div>
   </div>
 </section>
 
@@ -162,6 +179,7 @@
 <footer class="dock glass">
   <div class="controls">
     <button class="round primary" id="btnPause" title="开始骑行（连接骑行台后踩踏即自动出发）" aria-label="开始或暂停骑行"><span data-icon="play"></span></button>
+    <button class="round" id="btnLap" title="手动记圈（快捷键 L）" aria-label="手动记圈" disabled><span data-icon="flag"></span></button>
     <button class="round finish" id="btnFinish" title="结束并保存本次骑行" aria-label="结束并保存本次骑行" disabled><span data-icon="square"></span></button>
     <button class="round" id="btnReset" title="重新开始（丢弃当前进度）" aria-label="重新开始" disabled><span data-icon="rotate-ccw"></span></button>
     <button class="round" id="btnExport" title="导出 FIT（Strava / Garmin / VeloTrace）；完成后也可导出 TCX" aria-label="导出 FIT" disabled><span data-icon="download"></span></button>
@@ -184,8 +202,9 @@
   <div class="dialog" id="dialog" role="dialog" tabindex="-1"></div>
 </div>
 
-<!-- 原生模态确认框（顶层渲染，不与任何浮层/面板冲突） -->
+<!-- 原生模态确认框与表单弹窗（顶层渲染，不阻塞物理与 BLE 计时器） -->
 <dialog class="confirm-dialog" id="confirmModal" aria-labelledby="confirmTitle" aria-describedby="confirmBody"></dialog>
+<dialog class="confirm-dialog form-dialog" id="formModal" aria-labelledby="formModalTitle"></dialog>
 
 <!-- 设备日志抽屉 -->
 <aside class="drawer glass" id="drawer" aria-label="设备日志">

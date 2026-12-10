@@ -40,6 +40,13 @@ Source: "{#AppDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs cre
 Name: "{group}\VeloRealm"; Filename: "{app}\VeloRealm.exe"; WorkingDir: "{app}"
 Name: "{autodesktop}\VeloRealm"; Filename: "{app}\VeloRealm.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
+[Registry]
+; The velorealm:// app link scheme; Windows passes the link as an argument.
+Root: HKCU; Subkey: "Software\Classes\velorealm"; ValueType: string; ValueName: ""; ValueData: "URL:VeloRealm Protocol"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\velorealm"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\velorealm\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\VeloRealm.exe"",0"
+Root: HKCU; Subkey: "Software\Classes\velorealm\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\VeloRealm.exe"" ""%1"""
+
 [Run]
 Filename: "{app}\VeloRealm.exe"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,VeloRealm}"; Flags: nowait postinstall skipifsilent
 
