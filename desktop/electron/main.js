@@ -187,7 +187,9 @@ async function uploadFitToVeloTrace(filename, rawBytes) {
 }
 
 // ---------- Update check ----------
-async function checkForUpdates() {
+// At startup (`manual` false) it stays silent unless a newer version exists; from the menu it also reports
+// "up to date", "no release yet" and failures.
+async function checkForUpdates(manual) {
   const zh = isZh()
   const current = app.getVersion()
   const show = (opts) => (win && !win.isDestroyed() ? dialog.showMessageBox(win, opts) : dialog.showMessageBox(opts))
@@ -202,6 +204,7 @@ async function checkForUpdates() {
       signal: ac.signal,
     })
     if (resp.status === 404) {
+      if (!manual) return
       await show({
         type: 'info',
         title: zh ? '检查更新' : 'Check for Updates',
@@ -225,7 +228,7 @@ async function checkForUpdates() {
         cancelId: 1,
       })
       if (response === 0 && releaseUrl) shell.openExternal(releaseUrl)
-    } else {
+    } else if (manual) {
       await show({
         type: 'info',
         title: zh ? '检查更新' : 'Check for Updates',
@@ -233,6 +236,8 @@ async function checkForUpdates() {
       })
     }
   } catch (err) {
+    console.error(`Update check failed: ${err?.message || err}`)
+    if (!manual) return
     await show({
       type: 'warning',
       title: zh ? '检查更新失败' : 'Update Check Failed',
@@ -516,7 +521,7 @@ function buildMenu() {
   const fileSubmenu = [
     { label: t('打开数据目录', 'Open Data Folder'), click: openDataFolder },
   ]
-  if (!isMac) fileSubmenu.push({ label: t('检查更新…', 'Check for Updates…'), click: checkForUpdates })
+  if (!isMac) fileSubmenu.push({ label: t('检查更新…', 'Check for Updates…'), click: () => checkForUpdates(true) })
   fileSubmenu.push({ type: 'separator' }, { label: isMac ? t('关闭窗口', 'Close Window') : t('退出', 'Quit'), role: isMac ? 'close' : 'quit' })
 
   const template = [
@@ -548,7 +553,7 @@ function buildMenu() {
       label: app.name,
       submenu: [
         { label: t('关于 VeloRealm', 'About VeloRealm'), role: 'about' },
-        { label: t('检查更新…', 'Check for Updates…'), click: checkForUpdates },
+        { label: t('检查更新…', 'Check for Updates…'), click: () => checkForUpdates(true) },
         { type: 'separator' },
         { label: t('打开数据目录', 'Open Data Folder'), click: openDataFolder },
         { type: 'separator' },
@@ -620,5 +625,7 @@ if (!app.requestSingleInstanceLock()) {
     }
     buildMenu()
     createWindow()
+    // Unpacked dev runs carry no real version. Wait for the window so the dialog attaches to it.
+    if (app.isPackaged) win.once('ready-to-show', () => checkForUpdates(false))
   })
 }
