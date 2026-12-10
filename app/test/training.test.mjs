@@ -350,3 +350,45 @@ test('P1 ZWO 单引号属性与实体单遍反转义 + importBackup schema 校�
   assert.equal(clean.settings.camera, 'chase');
   assert.deepEqual(clean.settings.ftpHistory, [{ date: '2026-12-01', ftp: 250 }]);
 });
+
+test('查看已结束课表优先读取原历史，保留完成状态、当时的 FTP 和目标瓦数', async () => {
+  const { readFinishedRecord } = await import('../js/history.js');
+  const { isPlanRideCompleted } = await import('../js/plan.js');
+  const rec = { workoutCompleted: false, partial: true, ftp: 210, workout: { steps: [{ watts: [190, 210] }] } };
+  const snap = { routeId: 'climb', startWall: '2020-01-01T00:00:00.000Z', workout: { done: true } };
+  const read = async (key) => {
+    assert.equal(key, 'climb|2020-01-01T00:00:00.000Z');
+    return rec;
+  };
+  const fallback = () => { throw new Error('unexpected recovery'); };
+  assert.equal(await readFinishedRecord(snap, read, fallback), rec);
+  assert.equal(isPlanRideCompleted(rec), false);
+  assert.equal(await readFinishedRecord({ ...snap, finishedRecord: rec }, async () => undefined, fallback), rec);
+  assert.deepEqual(await readFinishedRecord(snap, async () => undefined, () => ({ partial: true })), { partial: true });
+  const unavailable = async () => { throw Error('read failed'); };
+  assert.equal(await readFinishedRecord({ ...snap, finishedRecord: rec }, unavailable, fallback), rec);
+  await assert.rejects(readFinishedRecord(snap, unavailable, fallback), /read failed/);
+});
+
+test('FIT local_timestamp uses the original ride offset independently of the export timezone', () => {
+  const sample = { t: 0, d: 0, lat: 0, lon: 0, ele: 0, power: 100, cadence: 80, speed: 0 };
+  const ride = { startWall: new Date('2023-01-01T12:00:00Z'), elapsed: 1, dist: 0, energyJ: 100, samples: [sample], utcOffsetMinutes: 480 };
+  const prior = process.env.TZ;
+  try {
+    process.env.TZ = 'Asia/Shanghai';
+    const first = rideToFit(ride);
+    const legacy = { ...ride };
+    delete legacy.utcOffsetMinutes;
+    const unknownOffset = rideToFit(legacy);
+    const activity = walkFit(unknownOffset).find((m) => m.global === 34);
+    assert.equal(activity.fields[5], 0xffffffff); // optional FIT local timestamp is unknown
+    assert.equal(activity.fields[253], Math.floor(ride.startWall.getTime() / 1000) + ride.elapsed - 631065600);
+    process.env.TZ = 'America/Los_Angeles';
+    assert.deepEqual(rideToFit(ride), first);
+    assert.deepEqual(rideToFit(legacy), unknownOffset);
+    assert.notDeepEqual(rideToFit({ ...ride, utcOffsetMinutes: -480 }), first);
+  } finally {
+    if (prior === undefined) delete process.env.TZ;
+    else process.env.TZ = prior;
+  }
+});

@@ -17,10 +17,22 @@ export function historyRecord(ride, routeKey, routeName) {
     : null;
   return {
     id: `${routeKey}|${startWall}`, routeId: routeKey, routeName, startWall,
+    utcOffsetMinutes: -new Date(Date.parse(startWall) + ride.elapsed * 1000).getTimezoneOffset(),
     elapsed: ride.elapsed, moving: ride.moving, dist: ride.dist, avgPower: ride.avgPower, energyJ: ride.energyJ, gain,
     routeCompleted, extended, routeElapsed,
     rider: ride.rider, segments, samples: ride.samples,
   };
+}
+
+/** Load a finished result for viewing. Current settings and an old snapshot's stopped workout flag are not historical facts. */
+export async function readFinishedRecord(snap, readHistory, restoreLegacy) {
+  let stored;
+  try { stored = await readHistory(`${snap.routeId}|${snap.startWall}`); }
+  catch (error) {
+    if (snap.finishedRecord) return snap.finishedRecord;
+    throw error;
+  }
+  return stored ?? snap.finishedRecord ?? restoreLegacy();
 }
 
 /** 参与整条路线 PB 比较的完赛用时；提前结束或未记录过线时间的续骑记录返回 null */
