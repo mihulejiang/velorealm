@@ -2,7 +2,7 @@
 // 这不能替代真机测试：真机的时序、特性组合与固件差异只能在实际骑行台上验证。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { FtmsTrainer, HeartRateMonitor, clampTargetPower } from '../js/devices.js';
+import { FtmsTrainer, HeartRateMonitor, clampTargetPower, releaseTrainerLoad } from '../js/devices.js';
 import { UUID, encodeIndoorBikeData, parseIndoorBikeData, hex } from '../js/ftms-codec.js';
 
 const dvOf = (bytes) => new DataView(new Uint8Array(bytes).buffer);
@@ -298,4 +298,27 @@ test('P1 FtmsTrainer：无僵尸重连监听器、请求控制超时报错、断
   assert.equal(dev5.connects, 1, '心率带握手期断线不得启动僵尸重连');
   assert.equal(hr5.state, 'disconnected');
   assert.ok(hrChar5);
+});
+
+test('完赛卸载按设备能力发命令，负应答后重试、失败不确认', async () => {
+  const onlyPower = [0, 0, 0, 0, 8, 0, 0, 0];
+  let failures = 1;
+  const mock = makeTrainer({ features: onlyPower, respond: b => b[0] === 5 && failures-- > 0 ? 0x04 : 1 });
+  const t = new FtmsTrainer();
+  await t.connect();
+  t.powerRange = { min: 40, max: 900, step: 5 };
+  assert.deepEqual(await releaseTrainerLoad(t, .004, () => true), { watts: 40 });
+  assert.deepEqual(mock.writes.slice(2), ['05 28 00', '05 28 00']);
+  const broken = makeTrainer({ respond: b => b[0] === 0x11 || b[0] === 5 ? 0x04 : 1 });
+  const t2 = new FtmsTrainer();
+  await t2.connect();
+  assert.equal(await releaseTrainerLoad(t2, .004, () => true), null);
+  assert.deepEqual(broken.writes.slice(2).map(w => w.slice(0,2)), ['11','05','11','05']);
+  // A newer ride must not receive an outstanding retry from the previous finish.
+  let active = true;
+  const skip = makeTrainer({ features: onlyPower, respond: b => { if (b[0] === 5) active = false; return b[0] === 5 ? 4 : 1; } });
+  const t3 = new FtmsTrainer();
+  await t3.connect();
+  assert.equal(await releaseTrainerLoad(t3, .004, () => active), null);
+  assert.equal(skip.writes.filter(w => w.startsWith('05')).length, 1);
 });

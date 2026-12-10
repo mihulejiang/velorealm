@@ -19,7 +19,7 @@ function db() {
       if (!d.objectStoreNames.contains('plans')) d.createObjectStore('plans', { keyPath: 'id' }).createIndex('date', 'date');
     };
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onerror = () => { dbp = null; reject(req.error); };
   });
   return dbp;
 }
@@ -30,19 +30,81 @@ async function tx(store, mode, fn) {
     const t = d.transaction(store, mode);
     const req = fn(t.objectStore(store));
     t.oncomplete = () => resolve(req?.result);
-    t.onerror = () => reject(t.error);
-    t.onabort = () => reject(t.error);
+    t.onerror = () => reject(t.error || req?.error || new Error('本地存储操作失败'));
+    t.onabort = () => reject(t.error || new Error('本地存储事务已中止'));
   });
 }
 
-export const saveRide = (snap) => tx('kv', 'readwrite', (s) => s.put(snap, KEY));
+export const saveRide = (snap) => changeRide(async (rides, kv) => {
+  const id = snapshotId(snap);
+  const [current, committed, deleted] = await Promise.all([
+    readRequest(kv.get(KEY)), readRequest(rides.getKey(id)), readRequest(kv.get(`deleted:${id}`)),
+  ]);
+  if (committed || deleted || (current && current.startWall > snap.startWall)) return;
+  if (snapshotId(current) === id && (current.finished || current.elapsed > snap.elapsed)) return;
+  kv.put(snap, KEY);
+});
 export const loadRide = () => tx('kv', 'readonly', (s) => s.get(KEY));
-export const clearRide = () => tx('kv', 'readwrite', (s) => s.delete(KEY));
+function readRequest(request) {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
 
-export const putHistory = (rec) => tx('rides', 'readwrite', (s) => s.put(rec));
+const snapshotId = (snap) => snap?.startWall ? `${snap.routeId}|${snap.startWall}` : null;
+export const getHistory = (id) => tx('rides', 'readonly', (s) => s.get(id));
+
+// IndexedDB serializes the identity checks and writes across all tabs of this origin.
+async function changeRide(change) {
+  const database = await db();
+  const t = database.transaction(['rides', 'kv'], 'readwrite');
+  const done = new Promise((resolve, reject) => {
+    t.oncomplete = resolve;
+    t.onabort = () => reject(t.error || new Error('骑行存储事务已中止'));
+  });
+  let result;
+  try {
+    result = await change(t.objectStore('rides'), t.objectStore('kv'));
+  } catch (error) {
+    try { t.abort(); } catch { /* Already aborted. */ }
+    await done.catch(() => {});
+    throw error;
+  }
+  await done;
+  return result;
+}
+
+export const clearRide = (expected) => changeRide(async (_rides, kv) => {
+  if (!expected || snapshotId(await readRequest(kv.get(KEY))) === snapshotId(expected)) kv.delete(KEY);
+});
+
+function storeFinish(snap, rec, checkpoint) {
+  return changeRide(async (rides, kv) => {
+    const [current, stored, deleted] = await Promise.all([
+      readRequest(kv.get(KEY)), readRequest(rides.get(rec.id)), readRequest(kv.get(`deleted:${rec.id}`)),
+    ]);
+    if (!stored && deleted) return { deleted: true };
+    const ownsSlot = current ? snapshotId(current) === rec.id : !stored;
+    if (checkpoint) {
+      if (ownsSlot && !stored) kv.put({ ...snap, pendingHistory: true }, KEY);
+      return { staged: ownsSlot && !stored };
+    }
+    if (!stored) rides.put(rec);
+    if (ownsSlot && (!stored || current?.pendingHistory)) kv.put({ ...snap, finishedRecord: stored ?? rec }, KEY);
+    return { record: stored ?? rec };
+  });
+}
+
+export const stageFinishedRide = (snap) => storeFinish(snap, snap.finishedRecord, true);
+export const saveFinishedRide = (snap, rec) => storeFinish(snap, rec, false);
 export const listHistory = () => tx('rides', 'readonly', (s) => s.getAll());
 export const historyForRoute = (routeId) => tx('rides', 'readonly', (s) => s.index('routeId').getAll(routeId));
-export const deleteHistory = (id) => tx('rides', 'readwrite', (s) => s.delete(id));
+export const deleteHistory = (id) => changeRide(async (rides, kv) => {
+  rides.delete(id);
+  kv.put(true, `deleted:${id}`); // A delayed retry in another tab must respect this deletion.
+  if (snapshotId(await readRequest(kv.get(KEY))) === id) kv.delete(KEY);
+});
 
 export const putRoute = (json) => tx('routes', 'readwrite', (s) => s.put(json));
 export const listRoutes = () => tx('routes', 'readonly', (s) => s.getAll());

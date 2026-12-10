@@ -30,6 +30,29 @@ export function clampTargetPower(watts, powerRange) {
   return w;
 }
 
+/** Return the acknowledged setting, or null if the trainer did not confirm reducing resistance. */
+export async function releaseTrainerLoad(trainer, crr, isCurrent) {
+  const watts = clampTargetPower(0, trainer.powerRange);
+  const commands = [];
+  if (trainer.features?.simulation !== false) {
+    commands.push({ setting: { grade: 0 }, send: () => trainer.setSimulation({ grade: 0, crr, cw: 0.51 }) });
+  }
+  if (trainer.features?.powerTarget !== false) {
+    commands.push({ setting: { watts }, send: () => trainer.setTargetPower(watts) });
+  }
+  for (let attempt = 0; attempt < 2 && commands.length; attempt++) {
+    for (const command of [...commands]) {
+      if (!isCurrent() || trainer.state !== 'connected') return null;
+      let result;
+      try { result = await command.send(); } catch { /* A failed write may be retried. */ }
+      if (result?.ok) return command.setting;
+      if (result?.result === 0x02) commands.splice(commands.indexOf(command), 1);
+    }
+    if (!attempt && commands.length) await new Promise(resolve => setTimeout(resolve, 350));
+  }
+  return null;
+}
+
 function waitCancelable(ms, signal) {
   return new Promise((resolve) => {
     if (signal?.aborted) { resolve(); return; }

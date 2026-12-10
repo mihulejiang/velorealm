@@ -1,7 +1,7 @@
 // VeloRealm desktop shell: serves the web app (app/ and routes/) through app://velorealm and shows it in a native
 // window. There is no backend; rides, history and settings stay in the window's IndexedDB / localStorage.
 const { app, BrowserWindow, Menu, dialog, ipcMain, net, powerSaveBlocker, protocol, session, shell } = require('electron')
-const crypto = require('node:crypto')
+const { sendFitFile } = require('./velotrace-upload')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -31,6 +31,7 @@ protocol.registerSchemesAsPrivileged([
 let win = null
 let winLoaded = false
 let rideActive = false
+let finishSavePending = false
 let allowCloseOnce = false
 let allowQuitOnce = false
 let confirmingLeave = false
@@ -112,7 +113,7 @@ async function detectVeloTrace() {
   return { running: false, url: null }
 }
 
-async function uploadFitToVeloTrace(filename, rawBytes) {
+async function uploadFitToVeloTrace(filename, rawBytes, retryOf) {
   if (typeof filename !== 'string' || !filename.toLowerCase().endsWith('.fit')) {
     return { ok: false, error: '仅支持上传 .fit 活动文件' }
   }
@@ -155,35 +156,10 @@ async function uploadFitToVeloTrace(filename, rawBytes) {
     clearTimeout(authTimer)
   }
 
-  // Step 2: 携带 Bearer token 与 Idempotency-Key 上传到 /api/v1/activities/upload（202 Accepted / 2xx 均视为成功入队）
-  const safeName = path.basename(filename).replace(/[^\w.-]/g, '_')
-  const idemKey = `velorealm-${crypto.createHash('sha256').update(bytes).digest('hex').slice(0, 32)}`
-  const form = new FormData()
-  form.append('file', new Blob([bytes], { type: 'application/vnd.ant.fit' }), safeName)
-  const upAc = new AbortController()
-  const upTimer = setTimeout(() => upAc.abort(), 10000)
-  try {
-    const resp = await net.fetch(`${status.url}/api/v1/activities/upload`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Idempotency-Key': idemKey,
-        Accept: 'application/json',
-      },
-      body: form,
-      redirect: 'manual',
-      credentials: 'omit',
-      signal: upAc.signal,
-    })
-    if (resp.status === 202 || (resp.status >= 200 && resp.status < 300)) {
-      return { ok: true, queued: resp.status === 202, url: status.url }
-    }
-    return { ok: false, error: `VeloTrace 上传返回 HTTP ${resp.status}，可导出 FIT 后手动导入` }
-  } catch (err) {
-    return { ok: false, error: `上传到 VeloTrace 失败：${err.message}` }
-  } finally {
-    clearTimeout(upTimer)
-  }
+  return sendFitFile({
+    fetch: (url, options) => net.fetch(url, options), url: status.url, accessToken, filename, bytes,
+    retryOf: typeof retryOf === 'string' ? retryOf : null,
+  })
 }
 
 // ---------- Update check ----------
@@ -257,13 +233,17 @@ async function confirmLeaveActiveRide(actionZh, actionEn) {
     const action = zh ? actionZh : actionEn
     const { response } = await dialog.showMessageBox(win, {
       type: 'warning',
-      buttons: zh ? ['继续骑行', action] : ['Keep Riding', action],
+      buttons: zh ? [finishSavePending ? '返回保存' : '继续骑行', action] : [finishSavePending ? 'Return to Save' : 'Keep Riding', action],
       defaultId: 0,
       cancelId: 0,
-      message: zh ? '当前正在骑行中' : 'A ride is currently in progress',
-      detail: zh
-        ? `${action}将中断当前未结束的骑行（进度会自动存档，重新打开后可恢复）。`
-        : `${action} will interrupt the active ride (progress is auto-saved and can be restored on reopen).`,
+      message: finishSavePending
+        ? (zh ? '骑行记录尚未确认保存' : 'The ride has not been confirmed saved')
+        : (zh ? '当前正在骑行中' : 'A ride is currently in progress'),
+      detail: finishSavePending
+        ? (zh ? '请返回完成保存，或先导出 FIT。现在离开可能丢失尚未写入的记录。' : 'Return to finish saving or export a FIT file. Leaving now may lose unwritten data.')
+        : (zh
+          ? `${action}将中断当前未结束的骑行（进度会自动存档，重新打开后可恢复）。`
+          : `${action} will interrupt the active ride (progress is auto-saved and can be restored on reopen).`),
     })
     return response === 1
   } finally {
@@ -355,9 +335,10 @@ ipcMain.handle('desktop:power-save', (event, active) => {
   return powerBlockerId !== null
 })
 
-ipcMain.on('desktop:ride-active', (event, active) => {
+ipcMain.on('desktop:ride-active', (event, active, saving) => {
   if (!win || event.sender !== win.webContents) return
   rideActive = !!active
+  finishSavePending = !!saving
 })
 
 ipcMain.handle('desktop:velotrace-status', (event) => {
@@ -367,7 +348,7 @@ ipcMain.handle('desktop:velotrace-status', (event) => {
 
 ipcMain.handle('desktop:velotrace-upload', (event, payload) => {
   if (!win || event.sender !== win.webContents) return { ok: false, error: '未授权请求' }
-  return uploadFitToVeloTrace(payload?.filename, payload?.bytes)
+  return uploadFitToVeloTrace(payload?.filename, payload?.bytes, payload?.retryOf)
 })
 
 ipcMain.handle('desktop:velotrace-open', async (event) => {

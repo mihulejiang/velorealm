@@ -137,7 +137,7 @@ function lapGroups(s, byStep) {
  *   ftp：写入阈值功率并计算 NP/IF/TSS；workout：骑行中执行的课表（写 workout_step，并按步骤分圈）
  * @returns {Uint8Array}
  */
-export function rideToFit(ride, { ftp = null, workout = null } = {}) {
+export function rideToFit(ride, { ftp = null, workout = null, utcOffsetMinutes = ride.utcOffsetMinutes } = {}) {
   const s = ride.samples;
   if (!s.length) throw new Error('没有记录点');
   const t0 = Math.floor((ride.startWall ?? new Date()).getTime() / 1000) - FIT_EPOCH_S;
@@ -206,8 +206,8 @@ export function rideToFit(ride, { ftp = null, workout = null } = {}) {
     threshold_power: ftp > 0 ? ftp : null,
   });
   const elapsedMs = ride.elapsed * 1000;
-  const tzOffset = -new Date().getTimezoneOffset() * 60;
-  w.message('activity', { timestamp: tEnd, total_timer_time: elapsedMs, num_sessions: 1, type: 0, event: 26, event_type: 1, local_timestamp: tEnd + tzOffset });
+  // Keep a finished ride's bytes stable across DST and travel, including idempotent uploads.
+  w.message('activity', { timestamp: tEnd, total_timer_time: elapsedMs, num_sessions: 1, type: 0, event: 26, event_type: 1, local_timestamp: Number.isFinite(utcOffsetMinutes) ? tEnd + utcOffsetMinutes * 60 : null });
 
   const data = w.buf.subarray(0, w.len);
   const out = new Uint8Array(14 + data.length + 2);
