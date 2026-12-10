@@ -106,9 +106,11 @@ export function drawRideChart(canvas, samples, ftp, { wbal = null } = {}) {
 
 const fmtDur = (s) => (s < 60 ? `${s}s` : s < 3600 ? `${Math.round(s / 60)}m` : `${+(s / 3600).toFixed(1)}h`);
 
-/** 功率曲线：对数时间轴，悬停显示该时长的最佳均功（与 FTP 的比值） */
-export function drawPowerCurve(canvas, curve, ftp) {
-  const pts = curve.filter((p) => p.watts != null);
+/** 功率曲线：对数时间轴，可选历史最佳曲线叠层对比，悬停显示该时长的最佳均功 */
+export function drawPowerCurve(canvas, curve, ftp, { compareCurve = null, compareLabel = '历史最佳', mainLabel = '本次' } = {}) {
+  const pts = (curve || []).filter((p) => p.watts != null);
+  const cmpPts = (compareCurve || []).filter((p) => p.watts != null);
+  const cmpBySec = new Map(cmpPts.map((p) => [p.sec, p.watts]));
   const draw = (hoverX = null) => {
     const dpr = devicePixelRatio || 1;
     const W = canvas.clientWidth, H = canvas.clientHeight;
@@ -120,32 +122,44 @@ export function drawPowerCurve(canvas, curve, ftp) {
     c.font = '500 10px "Inter Variable", "PingFang SC", sans-serif';
     if (pts.length < 2) { c.fillStyle = 'rgba(208,206,198,.6)'; c.fillText('数据太少，无法绘制功率曲线', 8, H / 2); return; }
     const pad = { l: 34, r: 8, t: 8, b: 16 };
-    const lx0 = Math.log(pts[0].sec), lx1 = Math.log(pts.at(-1).sec);
+    const minSec = Math.min(pts[0].sec, cmpPts[0]?.sec ?? pts[0].sec);
+    const maxSec = Math.max(pts.at(-1).sec, cmpPts.at(-1)?.sec ?? pts.at(-1).sec);
+    const lx0 = Math.log(minSec), lx1 = Math.log(maxSec);
     const X = (sec) => pad.l + ((Math.log(sec) - lx0) / (lx1 - lx0 || 1)) * (W - pad.l - pad.r);
-    const hi = Math.max(pts[0].watts, ftp || 0) * 1.08;
-    const Y = (w) => H - pad.b - (w / hi) * (H - pad.t - pad.b);
+    const maxMain = Math.max(...pts.map((p) => p.watts));
+    const maxCmp = cmpPts.length ? Math.max(...cmpPts.map((p) => p.watts)) : 0;
+    const hi = Math.max(maxMain, maxCmp, ftp || 0) * 1.08;
+    const Y = (w) => H - pad.b - (w / (hi || 1)) * (H - pad.t - pad.b);
     c.fillStyle = 'rgba(255,255,255,.03)'; c.fillRect(pad.l, pad.t, W - pad.l - pad.r, H - pad.t - pad.b);
     c.fillStyle = 'rgba(208,206,198,.55)'; c.strokeStyle = 'rgba(255,255,255,.06)'; c.lineWidth = 1;
     for (const w of [0.25, 0.5, 0.75, 1].map((k) => Math.round((hi * k) / 50) * 50)) {
       c.beginPath(); c.moveTo(pad.l, Math.round(Y(w)) + 0.5); c.lineTo(W - pad.r, Math.round(Y(w)) + 0.5); c.stroke();
       c.fillText(String(w), 2, Y(w) + 3);
     }
-    for (const sec of [5, 30, 60, 300, 1200, 3600, 7200]) if (sec >= pts[0].sec && sec <= pts.at(-1).sec) c.fillText(fmtDur(sec), Math.min(X(sec) - 6, W - 22), H - 4);
+    for (const sec of [5, 30, 60, 300, 1200, 3600, 7200]) if (sec >= minSec && sec <= maxSec) c.fillText(fmtDur(sec), Math.min(X(sec) - 6, W - 22), H - 4);
     if (ftp > 0) {
       c.strokeStyle = 'rgba(255,255,255,.45)'; c.setLineDash([3, 3]);
       c.beginPath(); c.moveTo(pad.l, Math.round(Y(ftp)) + 0.5); c.lineTo(W - pad.r, Math.round(Y(ftp)) + 0.5); c.stroke(); c.setLineDash([]);
     }
+    if (cmpPts.length >= 2) {
+      c.strokeStyle = 'rgba(239,159,39,.75)'; c.lineWidth = 1.5; c.setLineDash([4, 3]); c.beginPath();
+      cmpPts.forEach((p, i) => (i ? c.lineTo(X(p.sec), Y(p.watts)) : c.moveTo(X(p.sec), Y(p.watts))));
+      c.stroke(); c.setLineDash([]);
+    }
     c.strokeStyle = '#5b9bff'; c.lineWidth = 2; c.beginPath();
     pts.forEach((p, i) => (i ? c.lineTo(X(p.sec), Y(p.watts)) : c.moveTo(X(p.sec), Y(p.watts))));
     c.stroke();
-    c.fillStyle = 'rgba(35,35,32,.82)'; c.fillRect(pad.l, pad.t, 92, 16);
-    c.fillStyle = 'rgba(208,206,198,.9)'; c.fillText('功率曲线（本次）', pad.l + 5, pad.t + 11);
+    const legendTxt = cmpPts.length >= 2 ? `功率曲线（${mainLabel} / 虚线 ${compareLabel}）` : `功率曲线（${mainLabel}）`;
+    c.fillStyle = 'rgba(35,35,32,.82)'; c.fillRect(pad.l, pad.t, c.measureText(legendTxt).width + 10, 16);
+    c.fillStyle = 'rgba(208,206,198,.9)'; c.fillText(legendTxt, pad.l + 5, pad.t + 11);
     if (hoverX != null) {
       let best = pts[0];
       for (const p of pts) if (Math.abs(X(p.sec) - hoverX) < Math.abs(X(best.sec) - hoverX)) best = p;
       const x = X(best.sec), y = Y(best.watts);
       c.fillStyle = '#fff'; c.beginPath(); c.arc(x, y, 3.5, 0, Math.PI * 2); c.fill();
-      const txt = `${fmtDur(best.sec)}  ${Math.round(best.watts)} W${ftp > 0 ? ` · ${Math.round((best.watts / ftp) * 100)}% FTP` : ''}`;
+      const cmpW = cmpBySec.get(best.sec);
+      const cmpPart = cmpW != null ? ` · ${compareLabel} ${Math.round(cmpW)} W` : '';
+      const txt = `${fmtDur(best.sec)}  ${Math.round(best.watts)} W${ftp > 0 ? ` (${Math.round((best.watts / ftp) * 100)}%)` : ''}${cmpPart}`;
       const tw = c.measureText(txt).width + 10, tx = Math.min(Math.max(x - tw / 2, 0), W - tw);
       c.fillStyle = 'rgba(17,19,17,.85)'; c.fillRect(tx, Math.max(pad.t, y - 22), tw, 15);
       c.fillStyle = '#f1efe8'; c.fillText(txt, tx + 5, Math.max(pad.t, y - 22) + 11);

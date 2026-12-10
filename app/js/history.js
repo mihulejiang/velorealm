@@ -1,4 +1,5 @@
-// 骑行历史：完赛记录、个人最好成绩、幽灵骑手（按用时回放最好那次的位置）。纯函数，不依赖 DOM。
+// 骑行历史：完赛记录、个人最好成绩、幽灵骑手（按用时回放最好那次的位置）与目标 W/kg 领骑员 Pacer。纯函数，不依赖 DOM。
+import { steadySpeed, DEFAULTS } from './physics.js';
 
 /** 完赛后生成历史记录；id 由路线与出发时间决定，重复保存（如恢复后再次完赛）只会覆盖 */
 export function historyRecord(ride, routeKey, routeName) {
@@ -15,12 +16,14 @@ export function historyRecord(ride, routeKey, routeName) {
   const routeElapsed = routeCompleted
     ? (Number.isFinite(ride.routeFinishElapsed) ? ride.routeFinishElapsed : (!extended ? ride.elapsed : null))
     : null;
+  const wallElapsed = Math.max(ride.elapsed || 0, Number.isFinite(ride.wallElapsed) ? ride.wallElapsed : 0);
   return {
     id: `${routeKey}|${startWall}`, routeId: routeKey, routeName, startWall,
-    utcOffsetMinutes: -new Date(Date.parse(startWall) + ride.elapsed * 1000).getTimezoneOffset(),
-    elapsed: ride.elapsed, moving: ride.moving, dist: ride.dist, avgPower: ride.avgPower, energyJ: ride.energyJ, gain,
+    utcOffsetMinutes: -new Date(Date.parse(startWall) + wallElapsed * 1000).getTimezoneOffset(),
+    elapsed: ride.elapsed, wallElapsed, moving: ride.moving, dist: ride.dist, avgPower: ride.avgPower, energyJ: ride.energyJ, gain,
     routeCompleted, extended, routeElapsed,
     rider: ride.rider, segments, samples: ride.samples,
+    ...(ride.lapMarks?.length ? { lapMarks: ride.lapMarks } : {}),
   };
 }
 
@@ -78,5 +81,41 @@ export class Ghost {
   /** 幽灵到达距离 d 时的用时（原地停顿时取离开的时刻） */
   timeAt(d) { return Ghost.interp(this.d, this.t, d); }
   /** 与幽灵的时间差（秒）：正数表示落后 */
+  gap(dist, elapsed) { return elapsed - this.timeAt(dist); }
+}
+
+/**
+ * 自定义领骑员 Pacer：按目标 W/kg 沿路线坡度与海拔积分出稳态配速曲线，
+ * 与 Ghost 保持同一套 distAt / timeAt / gap 接口，首次骑行即可提供稳定参照。
+ */
+export class Pacer {
+  constructor(route, { wkg = 2.5, rider = {} } = {}) {
+    const p = { ...DEFAULTS, ...rider };
+    this.wkg = Math.max(0.5, Math.min(8, Number(wkg) || 2.5));
+    this.watts = Math.round(this.wkg * p.riderKg);
+    this.label = `${this.wkg.toFixed(1)} W/kg`;
+    const dArr = route?.d || [];
+    const eleArr = route?.ele || [];
+    const gradeArr = route?.grade || [];
+    this.d = [];
+    this.t = [];
+    if (dArr.length) {
+      this.d.push(dArr[0]);
+      this.t.push(0);
+      let curT = 0;
+      for (let i = 1; i < dArr.length; i++) {
+        const ds = Math.max(0, dArr[i] - dArr[i - 1]);
+        const g = ((gradeArr[i - 1] ?? 0) + (gradeArr[i] ?? 0)) / 2;
+        const ele = ((eleArr[i - 1] ?? 0) + (eleArr[i] ?? 0)) / 2;
+        const v = Math.max(0.5, steadySpeed(this.watts, g, ele, p));
+        curT += ds / v;
+        this.d.push(dArr[i]);
+        this.t.push(curT);
+      }
+    }
+    this.end = this.t.at(-1) ?? 0;
+  }
+  distAt(t) { return Ghost.interp(this.t, this.d, t); }
+  timeAt(d) { return Ghost.interp(this.d, this.t, d); }
   gap(dist, elapsed) { return elapsed - this.timeAt(dist); }
 }

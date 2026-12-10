@@ -30,14 +30,17 @@ export function rideMd(rec, athlete) {
   const ftp = rec.ftp || athlete.ftp;
   const st = rideStats(rec.samples, ftp);
   const an = analyzeRide(rec.samples, { ...athlete, ...(rec.athlete || {}), ftp });
+  const heading = rec.title && rec.title !== rec.routeName ? `${rec.title} · ${rec.routeName}` : rec.routeName;
   const lines = [
-    `## 骑行：${rec.routeName}（${new Date(rec.startWall).toLocaleString('zh-CN')}）`,
+    `## 骑行：${heading}（${new Date(rec.startWall).toLocaleString('zh-CN')}）`,
     `- 用时 ${fmtClock(rec.elapsed)}，距离 ${(rec.dist / 1000).toFixed(2)} km，爬升 ${r0(rec.gain)} m；按当时 FTP ${ftp} W 计算`,
     `- 均功 ${r0(st.avgPower)} W，NP ${r0(st.np)} W，IF ${r2(st.if)}，TSS ${r0(st.tss)}，VI ${r2(an.vi)}，做功 ${r0(st.workKj)} kJ`,
     `- 心率 均 ${r0(st.avgHr)} / 最高 ${r0(st.maxHr)} bpm，EF ${r2(an.ef)}，有氧解耦 ${an.decoupling ? `${an.decoupling.pct.toFixed(1)}%` : '--（不足 20 分钟或心率不全）'}，踏频 ${r0(st.avgCadence)} rpm`,
     `- 最佳功率：${an.curve.filter((p) => [5, 60, 300, 1200, 3600].includes(p.sec)).map((p) => `${fmtClock(p.sec)} ${r0(p.watts)} W`).join('，') || BEST_WINDOWS.map((w) => `${w}s ${r0(st.best[w])} W`).join('，')}`,
     `- 功率区间：${POWER_ZONES.map((z, i) => `Z${z.z} ${pctOf(st.zones[i], st.seconds)}`).join('，')}`,
   ];
+  if (Number.isInteger(rec.rpe) && rec.rpe >= 1 && rec.rpe <= 10) lines.push(`- 主观体感 RPE：${rec.rpe}/10`);
+  if (typeof rec.note === 'string' && rec.note.trim()) lines.push(`- 骑行备注：${rec.note.trim()}`);
   if (an.hrZones) {
     const tot = an.hrZones.reduce((a, b) => a + b, 0);
     lines.push(`- 心率区间（按 ${an.hrBasis.label} ${an.hrBasis.ref}，边界 ${hrZoneBpm(an.hrBasis).join('/')} bpm）：${HR_ZONES.map((z, i) => `Z${z.z} ${pctOf(an.hrZones[i], tot)}`).join('，')}`);
@@ -69,7 +72,9 @@ export function buildAiContext({ athlete, ride = null, recent = [], upcoming = [
     out.push('', `## 最近 ${recent.length} 次骑行`, '', '| 日期 | 路线 | 用时 | NP | IF | TSS | 课表 |', '| --- | --- | --- | --- | --- | --- | --- |');
     for (const r of recent) {
       const l = rideLoad(r, athlete.ftp);
-      out.push(`| ${rideDate(r)} | ${r.routeName} | ${fmtClock(r.elapsed)} | ${r0(l.np)} | ${r2(l.if)} | ${r0(l.tss)} | ${r.workout?.name || '—'} |`);
+      const label = r.title && r.title !== r.routeName ? `${r.title}（${r.routeName}）` : r.routeName;
+      const rpeTxt = Number.isInteger(r.rpe) && r.rpe >= 1 && r.rpe <= 10 ? ` · RPE ${r.rpe}` : '';
+      out.push(`| ${rideDate(r)} | ${label}${rpeTxt} | ${fmtClock(r.elapsed)} | ${r0(l.np)} | ${r2(l.if)} | ${r0(l.tss)} | ${r.workout?.name || '—'} |`);
     }
   }
   if (upcoming.length) {

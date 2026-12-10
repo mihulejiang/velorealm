@@ -13,7 +13,8 @@ contextBridge.exposeInMainWorld('velorealmDesktop', {
       retryOf,
       bytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes),
     }),
-  openVeloTrace: () => ipcRenderer.invoke('desktop:velotrace-open'),
+  openVeloTrace: (targetPath = '/') => ipcRenderer.invoke('desktop:velotrace-open', targetPath),
+  setBluetoothChooserRole: (role) => ipcRenderer.send('bluetooth-chooser:role', String(role || '')),
   onDeepLink: (callback) => {
     if (typeof callback !== 'function') return
     ipcRenderer.on('desktop:deep-link', (_event, url) => callback(url))

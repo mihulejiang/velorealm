@@ -85,12 +85,27 @@ export function parseWorkoutText(text) {
   let header = '';
   const flush = () => {
     if (!block) return;
-    for (let k = 0; k < block.reps; k++) steps.push(...block.steps.map((s) => ({ ...s, inRepeat: true })));
+    for (let k = 0; k < block.reps; k++) {
+      steps.push(...block.steps.map((s) => ({ ...s, cues: s.cues ? s.cues.map((c) => ({ ...c })) : undefined, inRepeat: true })));
+    }
     block = null;
   };
   String(text || '').split(/\r?\n/).forEach((raw, i) => {
     const line = raw.trim();
     if (!line) { flush(); header = ''; return; }
+    if (line.startsWith('>')) {
+      const targetList = block ? block.steps : steps;
+      const last = targetList.at(-1);
+      if (!last) return;
+      const body = line.slice(1).trim();
+      if (!body) return;
+      const parts = body.split(/\s+/);
+      const maybeOff = parseDuration(parts[0]);
+      const offset = maybeOff != null ? maybeOff : 0;
+      const cueText = (maybeOff != null ? parts.slice(1).join(' ') : body).trim();
+      if (cueText) (last.cues ||= []).push({ offset, text: cueText, duration: 8 });
+      return;
+    }
     if (line.startsWith('-')) {
       const r = parseStepLine(line.slice(1), header);
       if (r.error) { errors.push({ line: i + 1, msg: r.error }); return; }
@@ -142,7 +157,10 @@ function stepLine(s) {
   if (s.cad) t.push(s.cad[0] === s.cad[1] ? `${s.cad[0]}rpm` : `${s.cad[0]}-${s.cad[1]}rpm`);
   if (s.label) t.push(s.label);
   if (s.intensity !== 'active' && intensityFromText(s.label) !== s.intensity) t.push(`intensity=${s.intensity}`);
-  return `- ${t.join(' ')}`;
+  const head = `- ${t.join(' ')}`;
+  if (!s.cues?.length) return head;
+  const cueLines = s.cues.map((c) => `> ${c.offset > 0 ? `${formatDuration(c.offset)} ` : ''}${c.text}`);
+  return [head, ...cueLines].join('\n');
 }
 
 /** 步骤 → 文本（连续重复的 1–4 步一组合并为 “Nx”） */
@@ -167,12 +185,39 @@ export function workoutToText(steps) {
   return out.join('\n');
 }
 
-// ---------- 文件导入 ----------
+// ---------- 文件导入与导出 ----------
 const XML_ENTITIES = { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' };
 const xmlText = (s) => s.replace(/&(lt|gt|quot|apos|amp);/g, (_, e) => XML_ENTITIES[e]).trim();
+const escapeXml = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[c]);
 const attrs = (s) => Object.fromEntries([...s.matchAll(/(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)].map((m) => [m[1].toLowerCase(), m[2] ?? m[3]]));
 
-/** Zwift .zwo（功率为 FTP 的小数） */
+function parseZwoTextEvents(inner) {
+  if (!inner) return [];
+  const cues = [];
+  for (const m of inner.matchAll(/<textevent\b([^>]*?)\/?>/gi)) {
+    const a = attrs(m[1]);
+    const text = xmlText(a.message || '');
+    if (!text) continue;
+    const offset = Math.max(0, Math.round(Number(a.timeoffset) || 0));
+    const duration = Math.max(3, Math.round(Number(a.duration) || 8));
+    cues.push({ offset, text, duration });
+  }
+  return cues.sort((x, y) => x.offset - y.offset);
+}
+
+function zwoCadence(a, { resting = false } = {}) {
+  const loRaw = resting ? a.cadencerestinglow : a.cadencelow;
+  const hiRaw = resting ? a.cadencerestinghigh : a.cadencehigh;
+  if (loRaw != null || hiRaw != null) {
+    const lo = Math.round(Number(loRaw ?? hiRaw));
+    const hi = Math.round(Number(hiRaw ?? loRaw));
+    if (Number.isFinite(lo) && Number.isFinite(hi) && lo > 0 && hi > 0) return [Math.min(lo, hi), Math.max(lo, hi)];
+  }
+  const single = Number(resting ? a.cadenceresting : a.cadence);
+  return Number.isFinite(single) && single > 0 ? [Math.round(single), Math.round(single)] : null;
+}
+
+/** Zwift .zwo（功率为 FTP 的小数；支持 CadenceLow/CadenceHigh 与 <textevent> 提示语） */
 export function parseZwo(xml) {
   const name = xmlText(/<name>([\s\S]*?)<\/name>/i.exec(xml)?.[1] ?? '');
   const note = xmlText(/<description>([\s\S]*?)<\/description>/i.exec(xml)?.[1] ?? '');
@@ -180,24 +225,39 @@ export function parseZwo(xml) {
   if (body == null) throw new Error('不是有效的 ZWO 文件：找不到 <workout>');
   const steps = [];
   const pct = (v) => Math.round(Number(v) * 1000) / 10;
-  const cadOf = (v) => (v ? [Math.round(+v), Math.round(+v)] : null);
-  for (const m of body.matchAll(/<(SteadyState|SolidState|Warmup|Cooldown|Ramp|IntervalsT|FreeRide|MaxEffort)\b([^>]*?)\/?>/gi)) {
-    const tag = m[1].toLowerCase(), a = attrs(m[2]);
+  for (const m of body.matchAll(/<(SteadyState|SolidState|Warmup|Cooldown|Ramp|IntervalsT|FreeRide|MaxEffort)\b([^>]*?)(?:\/>|>([\s\S]*?)<\/\1>)/gi)) {
+    const tag = m[1].toLowerCase(), a = attrs(m[2]), inner = m[3] || '';
+    const cues = parseZwoTextEvents(inner);
     const dur = Math.round(Number(a.duration));
     if (tag === 'intervalst') {
       const reps = Math.max(1, Math.round(Number(a.repeat) || 1));
+      const onDur = Math.round(+a.onduration), offDur = Math.round(+a.offduration);
+      const startIdx = steps.length;
+      const spans = [];
+      let cursor = 0;
       for (let k = 0; k < reps; k++) {
-        steps.push({ dur: Math.round(+a.onduration), label: '训练', intensity: 'active', kind: 'fixed', unit: 'pct', a: pct(a.onpower), b: pct(a.onpower), cad: cadOf(a.cadence) });
-        steps.push({ dur: Math.round(+a.offduration), label: '恢复', intensity: 'rest', kind: 'fixed', unit: 'pct', a: pct(a.offpower), b: pct(a.offpower), cad: cadOf(a.cadenceresting) });
+        steps.push({ dur: onDur, label: '训练', intensity: 'active', kind: 'fixed', unit: 'pct', a: pct(a.onpower), b: pct(a.onpower), cad: zwoCadence(a) });
+        spans.push({ idx: steps.length - 1, start: cursor, end: cursor + onDur });
+        cursor += onDur;
+        steps.push({ dur: offDur, label: '恢复', intensity: 'rest', kind: 'fixed', unit: 'pct', a: pct(a.offpower), b: pct(a.offpower), cad: zwoCadence(a, { resting: true }) });
+        spans.push({ idx: steps.length - 1, start: cursor, end: cursor + offDur });
+        cursor += offDur;
       }
+      for (const c of cues) {
+        const target = spans.find((sp) => c.offset >= sp.start && c.offset < sp.end) || spans[0];
+        if (target && steps[target.idx]) {
+          (steps[target.idx].cues ||= []).push({ offset: Math.max(0, c.offset - target.start), text: c.text, duration: c.duration });
+        }
+      }
+      void startIdx;
     } else if (tag === 'freeride' || tag === 'maxeffort') {
-      steps.push({ dur, label: tag === 'maxeffort' ? '全力' : '自由骑', intensity: 'active', kind: 'free', unit: null, a: null, b: null, cad: cadOf(a.cadence) });
+      steps.push({ dur, label: tag === 'maxeffort' ? '全力' : '自由骑', intensity: 'active', kind: 'free', unit: null, a: null, b: null, cad: zwoCadence(a), ...(cues.length ? { cues } : {}) });
     } else if (tag === 'steadystate' || tag === 'solidstate') {
-      steps.push({ dur, label: '', intensity: 'active', kind: 'fixed', unit: 'pct', a: pct(a.power), b: pct(a.power), cad: cadOf(a.cadence) });
+      steps.push({ dur, label: '', intensity: 'active', kind: 'fixed', unit: 'pct', a: pct(a.power), b: pct(a.power), cad: zwoCadence(a), ...(cues.length ? { cues } : {}) });
     } else {
       // Warmup / Cooldown / Ramp：从 PowerLow 线性变到 PowerHigh
       const intensity = tag === 'warmup' ? 'warmup' : tag === 'cooldown' ? 'cooldown' : 'active';
-      steps.push({ dur, label: '', intensity, kind: 'ramp', unit: 'pct', a: pct(a.powerlow), b: pct(a.powerhigh), cad: cadOf(a.cadence) });
+      steps.push({ dur, label: '', intensity, kind: 'ramp', unit: 'pct', a: pct(a.powerlow), b: pct(a.powerhigh), cad: zwoCadence(a), ...(cues.length ? { cues } : {}) });
     }
   }
   return finishImported(steps, name, note);
@@ -249,7 +309,112 @@ export function importWorkoutFile(fileName, text) {
   return { name: r.name || base, note: r.note, source: ext || 'txt', text: workoutToText(r.steps), steps: r.steps };
 }
 
-// ---------- 内置课表（文本定义；id 与旧版一致，兼容已保存的设置和存档） ----------
+function stepToPctPair(s, ftp = 200) {
+  const safeFtp = ftp > 0 ? ftp : 200;
+  if (s.kind === 'free') return null;
+  const toPct = (v) => (s.unit === 'w' ? (v / safeFtp) * 100 : v);
+  if (s.kind === 'range') {
+    const mid = toPct((s.a + s.b) / 2);
+    return [mid, mid];
+  }
+  return [toPct(s.a), toPct(s.b)];
+}
+
+/** 导出 Zwift .zwo XML */
+export function exportWorkoutZwo(workout, ftp = 200) {
+  const steps = workout?.steps || [];
+  if (!steps.length) throw new Error('课表没有可导出的步骤');
+  const fmtF = (pct) => (pct / 100).toFixed(4).replace(/\.?0+$/, (m) => (m.startsWith('.') ? '' : m)) || '0';
+  const cadAttrs = (cad) => {
+    if (!cad) return '';
+    if (cad[0] === cad[1]) return ` Cadence="${Math.round(cad[0])}"`;
+    return ` CadenceLow="${Math.round(cad[0])}" CadenceHigh="${Math.round(cad[1])}"`;
+  };
+  const body = steps.map((s) => {
+    const dur = Math.max(1, Math.round(s.dur));
+    const cad = cadAttrs(s.cad);
+    let tag, extra;
+    if (s.kind === 'free') {
+      tag = 'FreeRide';
+      extra = `Duration="${dur}" FlatRoad="1"${cad}`;
+    } else {
+      const [pA, pB] = stepToPctPair(s, ftp);
+      if (s.kind === 'ramp') {
+        tag = s.intensity === 'warmup' ? 'Warmup' : s.intensity === 'cooldown' ? 'Cooldown' : 'Ramp';
+        extra = `Duration="${dur}" PowerLow="${fmtF(pA)}" PowerHigh="${fmtF(pB)}"${cad}`;
+      } else {
+        tag = 'SteadyState';
+        extra = `Duration="${dur}" Power="${fmtF(pA)}"${cad}`;
+      }
+    }
+    if (s.cues?.length) {
+      const inner = s.cues.map((c) => `      <textevent timeoffset="${Math.max(0, Math.round(c.offset || 0))}" message="${escapeXml(c.text)}"/>`).join('\n');
+      return `    <${tag} ${extra}>\n${inner}\n    </${tag}>`;
+    }
+    return `    <${tag} ${extra}/>`;
+  }).join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<workout_file>
+  <author>VeloRealm</author>
+  <name>${escapeXml(workout.name || 'VeloRealm 课表')}</name>
+  <description>${escapeXml(workout.note || '')}</description>
+  <sportType>bike</sportType>
+  <workout>
+${body}
+  </workout>
+</workout_file>`;
+}
+
+function exportCourseFile(workout, { mode, ftp = 200 }) {
+  const steps = workout?.steps || [];
+  if (!steps.length) throw new Error('课表没有可导出的步骤');
+  const safeFtp = ftp > 0 ? ftp : 200;
+  const fmtMin = (sec) => (sec / 60).toFixed(2);
+  const fmtVal = (v) => (mode === 'erg' ? String(Math.round(v)) : (Math.round(v * 10) / 10).toFixed(1));
+  const lines = [];
+  let t = 0;
+  for (const s of steps) {
+    const dur = Math.max(1, Math.round(s.dur));
+    let v0, v1;
+    if (s.kind === 'free') {
+      v0 = v1 = mode === 'erg' ? Math.round(safeFtp * 0.5) : 50;
+    } else if (mode === 'erg') {
+      const w = stepWatts(s, safeFtp, 1);
+      v0 = w[0]; v1 = w[1];
+    } else {
+      const p = stepToPctPair(s, safeFtp);
+      v0 = p[0]; v1 = p[1];
+    }
+    lines.push(`${fmtMin(t)}\t${fmtVal(v0)}`);
+    t += dur;
+    lines.push(`${fmtMin(t)}\t${fmtVal(v1)}`);
+  }
+  const cleanName = String(workout.name || 'workout').replace(/[\r\n]+/g, ' ').trim();
+  const cleanDesc = String(workout.note || cleanName).replace(/[\r\n]+/g, ' ').trim();
+  const ext = mode === 'erg' ? 'erg' : 'mrc';
+  return [
+    '[COURSE HEADER]',
+    'VERSION = 2',
+    'UNITS = ENGLISH',
+    `DESCRIPTION = ${cleanDesc}`,
+    `FILE NAME = ${cleanName}.${ext}`,
+    ...(mode === 'erg' ? [`FTP = ${Math.round(safeFtp)}`] : []),
+    mode === 'erg' ? 'MINUTES WATTS' : 'MINUTES PERCENT',
+    '[END COURSE HEADER]',
+    '[COURSE DATA]',
+    ...lines,
+    '[END COURSE DATA]',
+  ].join('\n');
+}
+
+/** 导出 .erg 文件（按指定 FTP 换算绝对瓦数） */
+export const exportWorkoutErg = (workout, ftp = 200) => exportCourseFile(workout, { mode: 'erg', ftp });
+
+/** 导出 .mrc 文件（%FTP 相对强度） */
+export const exportWorkoutMrc = (workout, ftp = 200) => exportCourseFile(workout, { mode: 'mrc', ftp });
+
+// ---------- 内置课表（文本定义；原有 5 个 id 与旧版一致，兼容已保存的设置和存档） ----------
+const RAMP_STEPS = Array.from({ length: 20 }, (_, i) => `- 1m ${52 + i * 6}% 阶梯${i + 1}`).join('\n');
 const BUILTIN_SRC = [
   ['erg-try', 'ERG 体验 6 分钟', '联调用：短时间内切换几档功率，确认骑行台能跟上',
     '- 2m 50% 轻松 intensity=warmup\n- 1m 80% 中等\n- 1m 100% FTP\n- 2m 50% 放松'],
@@ -261,10 +426,36 @@ const BUILTIN_SRC = [
     '- 10m ramp 50-80% 热身\n- 20m 97% 阈值\n- 5m 55% 恢复\n- 20m 97% 阈值\n- 10m ramp 60-45% 放松'],
   ['vo2-5x3', 'VO2max 5×3 分钟', '115% FTP，组间 3 分钟恢复',
     '- 12m ramp 50-80% 热身\n\n5x\n- 3m 115% VO2max\n- 3m 50% 恢复\n\n- 8m ramp 55-45% 放松'],
+  ['ftp-ramp', 'Ramp Test 阶梯 FTP 测试', '每分钟递增 6% FTP 骑至力竭后结束保存；按最佳 1 分钟功率 × 0.75 估算 FTP',
+    `- 5m 50% 热身 intensity=warmup\n${RAMP_STEPS}\n- 5m 45% 放松 intensity=cooldown`],
+  ['ftp-20m', '20 分钟 FTP 测试', '经典热身 + 5 分钟排空 + 20 分钟自由骑全力测试（按 20 分钟均功 × 0.95 估算 FTP）',
+    '- 10m ramp 50-75% 热身\n\n3x\n- 1m 100% 激活 100rpm\n- 1m 55% 恢复\n\n- 5m 55% 调整 intensity=rest\n- 5m 110% 排空无氧\n- 5m 55% 恢复 intensity=rest\n- 20m freeride 20分钟全力测试\n- 10m ramp 55-45% 放松'],
+  ['recovery-30', '恢复骑 30 分钟', 'Z1 主动恢复，高踏频低负荷排酸',
+    '- 5m 45% 热身 intensity=warmup\n- 20m 52% 90rpm 轻松恢复 intensity=rest\n- 5m 45% 放松 intensity=cooldown'],
+  ['tempo-sweetspot-climb', '节奏/甜区爬坡 50 分钟', '模拟长坡配速切换，提升持续推坡肌耐力',
+    '- 10m ramp 50-72% 热身\n\n2x\n- 10m 82% 80rpm 节奏爬坡\n- 5m 90% 75rpm 甜区推坡\n- 3m 55% 恢复\n\n- 4m ramp 55-45% 放松'],
+  ['neuromuscular-sprints', '神经肌肉短冲刺 35 分钟', '6 组 15 秒高踏频爆发冲刺与充分恢复',
+    '- 10m ramp 50-75% 热身\n\n6x\n- 15s 160% 105rpm 全力冲刺\n- 2m45s 52% 充分恢复\n\n- 7m ramp 55-45% 放松'],
 ];
 export const BUILTIN_WORKOUTS = BUILTIN_SRC.map(([id, name, note, text]) => ({ id, name, note, text, source: 'builtin', builtin: true, steps: parseWorkoutText(text).steps }));
 /** 兼容旧接口 */
 export const WORKOUTS = BUILTIN_WORKOUTS;
+
+/** 判断课表是否为 Ramp Test（用于完赛 FTP 估算公式选择） */
+export const isRampTestWorkout = (workout) => !!workout && (workout.id === 'ftp-ramp' || /ramp\s*test|阶梯.*ftp/i.test(workout.name || ''));
+
+/** 获取步骤在步内 tau 秒时应当显示的文字提示（来自 ZWO <textevent> 或 > 语法） */
+export function activeWorkoutCue(step, tau) {
+  const cues = step?.cues;
+  if (!Array.isArray(cues) || !cues.length || !Number.isFinite(tau)) return null;
+  let active = null;
+  for (const c of cues) {
+    const off = Math.max(0, Number(c.offset) || 0);
+    const dur = Math.max(3, Number(c.duration) || 8);
+    if (tau >= off && tau < off + dur) active = c;
+  }
+  return active;
+}
 
 export const findWorkout = (id, list = BUILTIN_WORKOUTS) => (id && list.find((w) => w.id === id)) || null;
 

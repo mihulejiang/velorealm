@@ -3,7 +3,10 @@
 const list = document.getElementById('list')
 const connect = document.getElementById('connect')
 const hint = document.getElementById('hint')
+const titleEl = document.getElementById('title')
 let selected = null
+let emptyHint = '正在搜索附近的设备…请确认设备已唤醒且没有连接到其他 App。'
+let latestCount = 0
 const itemById = new Map()
 
 function syncSelection() {
@@ -75,11 +78,23 @@ function render(devices) {
   }
   syncSelection()
   list.scrollTop = scrollTop
+  latestCount = devices.length
   hint.textContent = devices.length
     ? `发现 ${devices.length} 台设备，仍在继续搜索。选中后点击“连接”，或双击直接连接。`
-    : '正在搜索附近的设备…请确认设备已唤醒且没有连接到其他 App。'
+    : emptyHint
 }
 
+window.chooser.onMeta?.((meta) => {
+  if (!meta) return
+  if (meta.title) {
+    document.title = meta.title
+    if (titleEl) titleEl.textContent = meta.title
+  }
+  if (meta.emptyHint) {
+    emptyHint = meta.emptyHint
+    if (latestCount === 0) hint.textContent = emptyHint
+  }
+})
 window.chooser.onDevices(render)
 connect.addEventListener('click', () => selected && window.chooser.select(selected))
 document.getElementById('cancel').addEventListener('click', () => window.chooser.cancel())

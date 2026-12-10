@@ -10,7 +10,10 @@ const { SCHEME, ORIGIN, START_URL, resolveAppFile } = require('./static')
 const {
   RELEASES_API,
   compareVersions,
+  extractVeloTraceActivityId,
+  getBluetoothChooserMeta,
   getVeloTraceInstancePath,
+  openVeloTraceWithFallback,
   parseVeloTraceInstance,
   sanitizeDeepLink,
 } = require('./helpers')
@@ -156,10 +159,15 @@ async function uploadFitToVeloTrace(filename, rawBytes, retryOf) {
     clearTimeout(authTimer)
   }
 
-  return sendFitFile({
+  const result = await sendFitFile({
     fetch: (url, options) => net.fetch(url, options), url: status.url, accessToken, filename, bytes,
     retryOf: typeof retryOf === 'string' ? retryOf : null,
   })
+  if (result?.ok) {
+    const activityId = extractVeloTraceActivityId({ activity_ids: result.activityIds })
+    return { ...result, activityId, url: status.url }
+  }
+  return result
 }
 
 // ---------- Update check ----------
@@ -276,18 +284,23 @@ function serveApp() {
 // while the scan finds devices, and waits for the callback (a deviceId, or '' to cancel).
 let chooser = null // { window, callback }
 let latestDevices = [] // the newest list from select-bluetooth-device
+let chooserRole = ''
 
 function closeChooser(deviceId) {
   if (!chooser) return
   const { window, callback } = chooser
   chooser = null
+  chooserRole = ''
   callback(deviceId)
   if (!window.isDestroyed()) window.destroy()
 }
 
 function showChooser(parent, devices, callback) {
+  const meta = getBluetoothChooserMeta(chooserRole)
   if (chooser && !chooser.window.isDestroyed()) {
     chooser.callback = callback
+    chooser.window.setTitle(meta.title)
+    chooser.window.webContents.send('bluetooth-chooser:meta', meta)
     chooser.window.webContents.send('bluetooth-chooser:devices', devices)
     return
   }
@@ -300,7 +313,7 @@ function showChooser(parent, devices, callback) {
     minimizable: false,
     maximizable: false,
     fullscreenable: false,
-    title: '选择蓝牙设备',
+    title: meta.title,
     show: false,
     backgroundColor: '#111311',
     webPreferences: {
@@ -316,11 +329,17 @@ function showChooser(parent, devices, callback) {
   window.webContents.on('will-navigate', (event) => event.preventDefault())
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.once('did-finish-load', () => {
+    window.webContents.send('bluetooth-chooser:meta', meta)
     window.webContents.send('bluetooth-chooser:devices', latestDevices)
     window.show()
   })
   window.loadFile(path.join(__dirname, 'chooser.html'))
 }
+
+ipcMain.on('bluetooth-chooser:role', (event, role) => {
+  if (!win || event.sender !== win.webContents) return
+  chooserRole = String(role || '')
+})
 
 
 ipcMain.on('bluetooth-chooser:select', (event, deviceId) => {
@@ -351,14 +370,13 @@ ipcMain.handle('desktop:velotrace-upload', (event, payload) => {
   return uploadFitToVeloTrace(payload?.filename, payload?.bytes, payload?.retryOf)
 })
 
-ipcMain.handle('desktop:velotrace-open', async (event) => {
+ipcMain.handle('desktop:velotrace-open', async (event, rawPath = '/') => {
   if (!win || event.sender !== win.webContents) return false
-  const status = await detectVeloTrace()
-  if (status.running && status.url) {
-    await shell.openExternal(status.url)
-    return true
-  }
-  return false
+  return openVeloTraceWithFallback({
+    rawPath,
+    openExternal: (url) => shell.openExternal(url),
+    detectVeloTrace,
+  })
 })
 
 // Pairing prompts (Windows and Linux; macOS pairs through the system). Trainers and heart-rate straps normally need

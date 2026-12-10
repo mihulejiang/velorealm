@@ -98,6 +98,23 @@ function storeFinish(snap, rec, checkpoint) {
 
 export const stageFinishedRide = (snap) => storeFinish(snap, snap.finishedRecord, true);
 export const saveFinishedRide = (snap, rec) => storeFinish(snap, rec, false);
+/** 原地更新已保存骑行记录的元数据（标题/备注/RPE/VeloTrace ID），遵守删除墓碑不复活已删记录，并同步更新未清完赛快照 */
+export const updateHistoryRecord = (id, patch) => changeRide(async (rides, kv) => {
+  const [stored, deleted, current] = await Promise.all([
+    readRequest(rides.get(id)), readRequest(kv.get(`deleted:${id}`)), readRequest(kv.get(KEY)),
+  ]);
+  if (!stored || deleted) return null;
+  const updated = { ...stored };
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (v === undefined) delete updated[k];
+    else updated[k] = v;
+  }
+  rides.put(updated);
+  if (snapshotId(current) === id && current.finishedRecord) {
+    kv.put({ ...current, finishedRecord: updated }, KEY);
+  }
+  return updated;
+});
 export const listHistory = () => tx('rides', 'readonly', (s) => s.getAll());
 export const historyForRoute = (routeId) => tx('rides', 'readonly', (s) => s.index('routeId').getAll(routeId));
 export const deleteHistory = (id) => changeRide(async (rides, kv) => {
@@ -131,6 +148,8 @@ const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const WORKOUT_KINDS = new Set(['fixed', 'range', 'ramp', 'free']);
 const BASEMAP_IDS = new Set(['satellite', 'topo', 'dark']);
 const CAMERA_MODES = new Set(['chase', 'overhead', 'free']);
+const PACER_MODES = new Set(['off', 'pb', 'wkg']);
+const CONTROL_MODES = new Set(['sim', 'erg', 'res']);
 
 function isValidRouteItem(r) {
   if (!isPlainObj(r) || !isNonEmptyStr(r.id) || !isNonEmptyStr(r.name)) return false;
@@ -154,7 +173,11 @@ function isValidWorkoutItem(w) {
 }
 
 function isValidPlanItem(p) {
-  return isPlainObj(p) && isNonEmptyStr(p.id) && typeof p.date === 'string' && ISO_DATE_RE.test(p.date) && isNonEmptyStr(p.workoutId);
+  if (!isPlainObj(p) || !isNonEmptyStr(p.id) || typeof p.date !== 'string' || !ISO_DATE_RE.test(p.date) || !isNonEmptyStr(p.workoutId)) return false;
+  if (p.note != null && typeof p.note !== 'string') return false;
+  if (p.skipped != null && typeof p.skipped !== 'boolean') return false;
+  if (p.linkedRideId != null && typeof p.linkedRideId !== 'string') return false;
+  return true;
 }
 
 function isValidRideWorkout(wk) {
@@ -182,6 +205,12 @@ function isValidRideItem(r) {
   if (!isPlainObj(r) || !isNonEmptyStr(r.id) || !isNonEmptyStr(r.routeId) || !isNonEmptyStr(r.routeName)) return false;
   if (typeof r.startWall !== 'string' || Number.isNaN(Date.parse(r.startWall))) return false;
   if (!Number.isFinite(r.elapsed) || r.elapsed < 0 || !Number.isFinite(r.dist) || r.dist < 0) return false;
+  if (r.wallElapsed != null && (!Number.isFinite(r.wallElapsed) || r.wallElapsed < 0)) return false;
+  if (r.utcOffsetMinutes != null && (!Number.isFinite(r.utcOffsetMinutes) || Math.abs(r.utcOffsetMinutes) > 840)) return false;
+  if (r.title != null && typeof r.title !== 'string') return false;
+  if (r.note != null && typeof r.note !== 'string') return false;
+  if (r.rpe != null && (!Number.isInteger(r.rpe) || r.rpe < 1 || r.rpe > 10)) return false;
+  if (r.velotraceActivityId != null && typeof r.velotraceActivityId !== 'string') return false;
   if (r.ftp != null && (!Number.isFinite(r.ftp) || r.ftp <= 0 || r.ftp > 2000)) return false;
   if (r.workout != null && !isValidRideWorkout(r.workout)) return false;
   if (r.athlete != null && !isValidRideAthlete(r.athlete)) return false;
@@ -210,8 +239,23 @@ function sanitizeSettings(raw) {
   bool('terrain');
   if (typeof raw.basemap === 'string' && BASEMAP_IDS.has(raw.basemap)) out.basemap = raw.basemap;
   if (typeof raw.camera === 'string' && CAMERA_MODES.has(raw.camera)) out.camera = raw.camera;
+  if (typeof raw.pacerMode === 'string' && PACER_MODES.has(raw.pacerMode)) out.pacerMode = raw.pacerMode;
+  num('pacerWkg', 0.5, 8);
+  if (typeof raw.controlMode === 'string' && CONTROL_MODES.has(raw.controlMode)) out.controlMode = raw.controlMode;
+  num('resistancePct', 0, 100);
+  num('ergManualWatts', 50, 1000);
   if (typeof raw.workout === 'string') out.workout = raw.workout;
   if (raw.routeId === null || isNonEmptyStr(raw.routeId)) out.routeId = raw.routeId;
+  if (isPlainObj(raw.devices)) {
+    const devs = {};
+    for (const k of ['ftms', 'hr', 'pm']) {
+      const d = raw.devices[k];
+      if (isPlainObj(d) && (isNonEmptyStr(d.id) || isNonEmptyStr(d.name))) {
+        devs[k] = { id: isNonEmptyStr(d.id) ? d.id.slice(0, 128) : '', name: isNonEmptyStr(d.name) ? d.name.slice(0, 80) : '' };
+      }
+    }
+    if (Object.keys(devs).length) out.devices = devs;
+  }
   if (isPlainObj(raw.laps)) {
     const laps = {};
     for (const [k, v] of Object.entries(raw.laps)) {

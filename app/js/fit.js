@@ -16,6 +16,8 @@ const T = {
 // 消息定义：全局编号与字段 [字段号, 类型, 名称, 字符串字节数]
 const MSG = {
   file_id: [0, [[0, 'enum', 'type'], [1, 'uint16', 'manufacturer'], [2, 'uint16', 'product'], [3, 'uint32z', 'serial_number'], [4, 'uint32', 'time_created']]],
+  device_info: [23, [[253, 'uint32', 'timestamp'], [0, 'uint8', 'device_index'], [1, 'uint8', 'device_type'], [2, 'uint16', 'manufacturer'],
+    [3, 'uint32z', 'serial_number'], [4, 'uint16', 'product'], [5, 'uint16', 'software_version'], [25, 'enum', 'source_type']]],
   event: [21, [[253, 'uint32', 'timestamp'], [0, 'enum', 'event'], [1, 'enum', 'event_type']]],
   record: [20, [[253, 'uint32', 'timestamp'], [0, 'sint32', 'position_lat'], [1, 'sint32', 'position_long'], [2, 'uint16', 'altitude'],
     [3, 'uint8', 'heart_rate'], [4, 'uint8', 'cadence'], [5, 'uint32', 'distance'], [6, 'uint16', 'speed'], [7, 'uint16', 'power']]],
@@ -32,7 +34,8 @@ const MSG = {
     [14, 'uint16', 'avg_speed'], [15, 'uint16', 'max_speed'], [16, 'uint8', 'avg_heart_rate'], [17, 'uint8', 'max_heart_rate'],
     [18, 'uint8', 'avg_cadence'], [19, 'uint8', 'max_cadence'], [20, 'uint16', 'avg_power'], [21, 'uint16', 'max_power'],
     [22, 'uint16', 'total_ascent'], [23, 'uint16', 'total_descent'], [25, 'uint16', 'first_lap_index'], [26, 'uint16', 'num_laps'],
-    [34, 'uint16', 'normalized_power'], [35, 'uint16', 'training_stress_score'], [36, 'uint16', 'intensity_factor'], [45, 'uint16', 'threshold_power']]],
+    [34, 'uint16', 'normalized_power'], [35, 'uint16', 'training_stress_score'], [36, 'uint16', 'intensity_factor'], [45, 'uint16', 'threshold_power'],
+    [48, 'uint32', 'total_work']]],
   workout: [26, [[4, 'enum', 'sport'], [11, 'enum', 'sub_sport'], [6, 'uint16', 'num_valid_steps'], [8, 'string', 'wkt_name', 64]]],
   workout_step: [27, [[254, 'uint16', 'message_index'], [0, 'string', 'wkt_step_name', 32], [1, 'enum', 'duration_type'], [2, 'uint32', 'duration_value'],
     [3, 'enum', 'target_type'], [4, 'uint32', 'target_value'], [5, 'uint32', 'custom_target_value_low'], [6, 'uint32', 'custom_target_value_high'],
@@ -98,9 +101,10 @@ const clampInvalid = (v, max) => (v == null || !Number.isFinite(v) || v < 0 || v
 const INTENSITY_FIT = { active: 0, rest: 1, warmup: 2, cooldown: 3 };
 const FIT_W = (w) => (w == null ? null : Math.round(w) + 1000); // 自定义功率目标：>1000 表示瓦数
 
-/** 一段记录点的汇总（lap / session 共用） */
-function totalsOf(pts, elapsedSec, dist) {
-  elapsedSec = Math.max(0, elapsedSec || 0);
+/** 一段记录点的汇总（lap / session 共用）：区分挂钟 total_elapsed_time 与有效计时 total_timer_time */
+function totalsOf(pts, timerSec, dist, elapsedSec = timerSec) {
+  timerSec = Math.max(0, timerSec || 0);
+  elapsedSec = Math.max(timerSec, elapsedSec || 0);
   dist = Math.max(0, dist || 0);
   let asc = 0, desc = 0, maxSpd = 0, maxP = 0, maxHr = 0, maxCad = 0, hrSum = 0, hrN = 0, cadSum = 0, cadN = 0, pSum = 0;
   pts.forEach((p, i) => {
@@ -110,21 +114,23 @@ function totalsOf(pts, elapsedSec, dist) {
     if (p.cadence) { maxCad = Math.max(maxCad, p.cadence); cadSum += p.cadence; cadN++; }
   });
   return {
-    total_elapsed_time: elapsedSec * 1000, total_timer_time: elapsedSec * 1000, total_distance: dist * 100,
-    avg_speed: elapsedSec > 0 ? (dist / elapsedSec) * 1000 : null, max_speed: maxSpd * 1000,
+    total_elapsed_time: elapsedSec * 1000, total_timer_time: timerSec * 1000, total_distance: dist * 100,
+    avg_speed: timerSec > 0 ? (dist / timerSec) * 1000 : null, max_speed: maxSpd * 1000,
     avg_heart_rate: hrN ? hrSum / hrN : null, max_heart_rate: maxHr || null,
     avg_cadence: cadN ? cadSum / cadN : null, max_cadence: maxCad || null,
     avg_power: pts.length ? pSum / pts.length : null, max_power: maxP, total_ascent: asc, total_descent: desc,
   };
 }
 
-/** 按课表步骤（记录点的 st）把记录点切成连续的段；没有课表时整段一个 */
-function lapGroups(s, byStep) {
-  if (!byStep) return [{ st: null, pts: s }];
+/** 按课表步骤（st）或手动记圈（lap）把记录点切成连续分段；两者均无时整段一圈 */
+function lapGroups(s, byStep, byManualLap) {
+  if (!byStep && !byManualLap) return [{ st: null, lap: 0, pts: s }];
   const groups = [];
   for (const p of s) {
-    const st = p.st ?? null;
-    if (!groups.length || groups.at(-1).st !== st) groups.push({ st, pts: [] });
+    const st = byStep ? (p.st ?? null) : null;
+    const lap = byManualLap ? (p.lap ?? 0) : 0;
+    const cur = groups.at(-1);
+    if (!cur || cur.st !== st || cur.lap !== lap) groups.push({ st, lap, pts: [] });
     groups.at(-1).pts.push(p);
   }
   return groups;
@@ -143,11 +149,23 @@ export function rideToFit(ride, { ftp = null, workout = null, utcOffsetMinutes =
   const t0 = Math.floor((ride.startWall ?? new Date()).getTime() / 1000) - FIT_EPOCH_S;
   const ts = (t) => t0 + Math.round(t);
   const semi = (deg) => (deg == null ? null : deg * SEMI);
-  const tEnd = ts(ride.elapsed);
+  const timerSec = Math.max(0, ride.elapsed || 0);
+  const wallFromDates = ride.startWall && ride.endWall
+    ? (new Date(ride.endWall).getTime() - new Date(ride.startWall).getTime()) / 1000
+    : null;
+  const totalElapsedSec = Math.max(
+    timerSec,
+    Number.isFinite(ride.wallElapsed) ? ride.wallElapsed : 0,
+    Number.isFinite(wallFromDates) ? wallFromDates : 0,
+  );
+  const pauseExtraSec = Math.max(0, totalElapsedSec - timerSec);
+  const tEnd = ts(totalElapsedSec);
+  const serial = (t0 >>> 0) || 1;
   const w = new Writer();
   const steps = workout?.steps?.length ? workout.steps : null;
 
-  w.message('file_id', { type: 4, manufacturer: 255, product: 0, serial_number: (t0 >>> 0) || 1, time_created: t0 });
+  w.message('file_id', { type: 4, manufacturer: 255, product: 0, serial_number: serial, time_created: t0 });
+  w.message('device_info', { timestamp: t0, device_index: 0, device_type: 0, manufacturer: 255, serial_number: serial, product: 0, software_version: 10, source_type: 5 });
   if (steps) {
     w.message('workout', { sport: 2, sub_sport: 58, num_valid_steps: steps.length, wkt_name: workout.name });
     steps.forEach((st, i) => {
@@ -171,19 +189,22 @@ export function rideToFit(ride, { ftp = null, workout = null, utcOffsetMinutes =
   }
   w.message('event', { timestamp: tEnd, event: 0, event_type: 4 }); // timer stop_all
 
-  // 圈：有课表时每个步骤一圈（课表前后的自由段各成一圈），否则整段一圈
-  const groups = lapGroups(s, !!steps && s.some((p) => p.st != null));
+  // 圈：有课表时按步骤分圈，有手动记圈时按记圈分段（两者同时存在时并集分圈），否则整段一圈
+  const byStep = !!steps && s.some((p) => p.st != null);
+  const byManualLap = s.some((p) => (p.lap ?? 0) > 0);
+  const groups = lapGroups(s, byStep, byManualLap);
   let startT = 0, startD = 0;
   groups.forEach((g, k) => {
     const nextFirst = groups[k + 1]?.pts[0];
-    const endT = Math.max(startT, nextFirst ? nextFirst.t : ride.elapsed);
+    const endT = Math.max(startT, nextFirst ? nextFirst.t : timerSec);
     const endD = Math.max(startD, nextFirst ? nextFirst.d : ride.dist);
     const lapSec = Math.max(0, endT - startT);
     const lapDist = Math.max(0, endD - startD);
+    const lapElapsed = k === groups.length - 1 ? lapSec + pauseExtraSec : lapSec;
     const first = g.pts[0], last = g.pts.at(-1);
-    const tot = totalsOf(g.pts, lapSec, lapDist);
+    const tot = totalsOf(g.pts, lapSec, lapDist, lapElapsed);
     w.message('lap', {
-      ...tot, timestamp: ts(endT), start_time: ts(startT), event: 9, event_type: 1,
+      ...tot, timestamp: k === groups.length - 1 ? tEnd : ts(endT), start_time: ts(startT), event: 9, event_type: 1,
       start_position_lat: semi(first.lat), start_position_long: semi(first.lon), end_position_lat: semi(last.lat), end_position_long: semi(last.lon),
       total_calories: ((tot.avg_power || 0) * lapSec) / 4184 / 0.24,
       lap_trigger: nextFirst ? 0 : 7, sport: 2,
@@ -193,11 +214,16 @@ export function rideToFit(ride, { ftp = null, workout = null, utcOffsetMinutes =
   });
 
   const st = ftp > 0 ? rideStats(s, ftp) : null;
+  const totalWorkJ = Math.max(
+    0,
+    Math.round(Number.isFinite(ride.energyJ) ? ride.energyJ : s.reduce((a, p) => a + Math.max(0, p.power || 0), 0)),
+  );
   const totals = {
-    ...totalsOf(s, ride.elapsed, ride.dist),
+    ...totalsOf(s, timerSec, ride.dist, totalElapsedSec),
     timestamp: tEnd, start_time: t0, start_position_lat: semi(s[0].lat), start_position_long: semi(s[0].lon),
     total_calories: ride.energyJ / 4184 / 0.24, // 与 TCX 相同：机械功 ÷ 约 24% 人体效率
     avg_power: ride.avgPower ?? null,
+    total_work: totalWorkJ,
   };
   w.message('session', {
     ...totals, event: 8, event_type: 1, sport: 2, sub_sport: 58, first_lap_index: 0, num_laps: groups.length,
@@ -205,9 +231,9 @@ export function rideToFit(ride, { ftp = null, workout = null, utcOffsetMinutes =
     training_stress_score: st?.tss == null ? null : st.tss * 10, intensity_factor: st?.if == null ? null : st.if * 1000,
     threshold_power: ftp > 0 ? ftp : null,
   });
-  const elapsedMs = ride.elapsed * 1000;
+  const timerMs = timerSec * 1000;
   // Keep a finished ride's bytes stable across DST and travel, including idempotent uploads.
-  w.message('activity', { timestamp: tEnd, total_timer_time: elapsedMs, num_sessions: 1, type: 0, event: 26, event_type: 1, local_timestamp: Number.isFinite(utcOffsetMinutes) ? tEnd + utcOffsetMinutes * 60 : null });
+  w.message('activity', { timestamp: tEnd, total_timer_time: timerMs, num_sessions: 1, type: 0, event: 26, event_type: 1, local_timestamp: Number.isFinite(utcOffsetMinutes) ? tEnd + utcOffsetMinutes * 60 : null });
 
   const data = w.buf.subarray(0, w.len);
   const out = new Uint8Array(14 + data.length + 2);

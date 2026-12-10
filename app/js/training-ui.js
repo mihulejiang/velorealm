@@ -1,9 +1,14 @@
 // 训练面板：计划（周视图）、课表库（新建 / 编辑 / 导入）、运动员（FTP 历史、心率、W′）。
 // 数据与骑行逻辑由 main.js 通过 ctx 传入；本模块只负责界面。
-import { parseWorkoutText, makeWorkout, importWorkoutFile, estimateWorkout, findWorkout, workoutToText } from './workout.js';
+import {
+  parseWorkoutText, makeWorkout, importWorkoutFile, estimateWorkout, findWorkout, workoutToText,
+  exportWorkoutZwo, exportWorkoutErg, exportWorkoutMrc,
+} from './workout.js';
 import { planWeek, weekStart, addDays, newPlanId, rideDate } from './plan.js';
 import { isoDate, ftpOn, setFtpOn, hrBasis, hrZoneBpm, HR_ZONES } from './athlete.js';
 import { POWER_ZONES } from './ride.js';
+import { aggregateRides } from './analysis.js';
+import { drawPowerCurve } from './ride-chart.js';
 
 const WEEKDAY = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 const NEW_TEMPLATE = '- 10m ramp 50-75% 热身\n\n4x\n- 4m 105% 阈值以上 90rpm\n- 3m 55% 恢复\n\n- 10m 50% 放松';
@@ -11,7 +16,8 @@ const SYNTAX_HELP = `<p>每个步骤一行，以 <code>-</code> 开头：<b>时�
 <ul>
 <li>时长：<code>10m</code> <code>30s</code> <code>1m30</code> <code>1h</code></li>
 <li>目标：<code>90%</code>（FTP 百分比）、<code>80-90%</code>（范围，ERG 取中值）、<code>250w</code>、<code>Z2</code>、<code>ramp 50-75%</code>（线性变化）、<code>freeride</code>（自由骑，按路线坡度）</li>
-<li>可选：踏频 <code>90rpm</code>、强度标签 <code>intensity=warmup|active|rest|cooldown</code></li>
+<li>可选：踏频 <code>90rpm</code> 或 <code>85-95rpm</code>、强度标签 <code>intensity=warmup|active|rest|cooldown</code></li>
+<li>骑行提示语：在步骤下一行写 <code>&gt; 30s 抬高踏频</code>（或 <code>&gt; 文字</code>），骑行到该时刻会在 HUD 弹出提示</li>
 <li>重复：单独一行写 <code>4x</code>（可带小标题，如 <code>主课 4x</code>），其后的步骤到空行为止重复 4 次</li>
 </ul><p>语法取自 intervals.icu 课表写法的常用子集，可直接粘贴 AI 给出的同格式课表。</p>`;
 
@@ -60,7 +66,7 @@ export function initTraining(ctx) {
     try {
       if (tab === 'plan') await renderPlan();
       else if (tab === 'library') editing ? renderEditor() : renderLibrary();
-      else renderAthlete();
+      else await renderAthlete();
     } catch (e) {
       body.innerHTML = `<p class="empty">读取失败：${esc(e.message)}</p>`;
       ctx.log('err', `训练面板：${e.message}`);
@@ -83,16 +89,24 @@ export function initTraining(ctx) {
     const t = wk.totals;
     const opts = workoutOptions();
     const day = (d, i) => {
-      const items = d.items.map(({ plan, workout, est, ride, load }) => {
-        const status = ride ? 'done' : d.date < today ? 'missed' : 'pending';
-        const statusTxt = ride ? '<span data-icon="check" data-size="12"></span>已完成' : status === 'missed' ? '未完成' : d.date === today ? '今天' : '';
+      const items = d.items.map(({ plan, workout, est, ride, load, skipped, linked, makeup }) => {
+        const status = skipped ? 'skipped' : ride ? 'done' : d.date < today ? 'missed' : 'pending';
+        const statusTxt = skipped
+          ? '已跳过'
+          : ride
+            ? `<span data-icon="check" data-size="12"></span>${makeup ? '已补练' : linked ? '已关联' : '已完成'}`
+            : status === 'missed' ? '未完成' : d.date === today ? '今天' : '';
         return `<div class="p-item ${status}" data-plan="${esc(plan.id)}" data-wid="${esc(plan.workoutId)}" ${ride ? `data-ride="${encodeURIComponent(ride.id)}"` : ''}>
           <div class="p-top"><span class="p-name" title="${esc(workout?.note || '')}">${workout ? esc(workout.name) : '（课表已删除）'}</span><span class="p-status">${statusTxt}</span></div>
           ${workout ? `<div class="wk-strip mini">${ctx.stripHtml(workout.steps, d.ftp)}</div>` : ''}
           <div class="p-meta">${est ? `${fmtTime(est.total)} · TSS ${r0(est.tss)}` : ''}${load ? ` · 实际 ${r0(load.tss)}` : ''}</div>
+          ${plan.note ? `<div class="p-note" title="${esc(plan.note)}">${esc(plan.note)}</div>` : ''}
           <div class="p-acts">
-            ${workout && !ride ? '<button class="mini txt" data-pa="ride" title="选为当前训练">骑这个</button>' : ''}
+            ${workout && !ride && !skipped ? '<button class="mini txt" data-pa="ride" title="选为当前训练">骑这个</button>' : ''}
             ${ride ? '<button class="mini txt" data-pa="view" title="查看这次骑行的统计与完成情况">查看</button>' : ''}
+            ${linked ? '<button class="mini txt" data-pa="unlink" title="取消手动关联的骑行记录">解绑</button>' : (!ride && !skipped ? '<button class="mini" data-pa="link" title="手动关联一条已完成骑行（补练）" aria-label="关联已完成骑行"><span data-icon="link" data-size="12"></span></button>' : '')}
+            <button class="mini" data-pa="note" title="${plan.note ? '编辑计划备注' : '添加计划备注'}" aria-label="编辑计划备注"><span data-icon="message-square" data-size="12"></span></button>
+            <button class="mini txt" data-pa="skip" title="${skipped ? '恢复为待完成计划' : '标记当天跳过/休息'}">${skipped ? '恢复' : '跳过'}</button>
             <button class="mini" data-pa="del" title="从计划中移除" aria-label="从计划中移除"><span data-icon="x" data-size="12"></span></button>
           </div>
         </div>`;
@@ -173,6 +187,72 @@ export function initTraining(ctx) {
       ctx.onPlansChanged();
       return;
     }
+    if (btn.dataset.pa === 'skip' && item) {
+      const plans = await store.listPlans();
+      const plan = plans.find((p) => p.id === item.dataset.plan);
+      if (plan) {
+        await store.putPlan({ ...plan, skipped: !plan.skipped });
+        ctx.toast(plan.skipped ? '已恢复计划' : '已标记为跳过/休息');
+        await render();
+        ctx.onPlansChanged();
+      }
+      return;
+    }
+    if (btn.dataset.pa === 'note' && item) {
+      const plans = await store.listPlans();
+      const plan = plans.find((p) => p.id === item.dataset.plan);
+      if (!plan) return;
+      const res = await ctx.formDialog({
+        title: `计划备注（${plan.date}）`,
+        iconName: 'message-square',
+        okText: '保存备注',
+        bodyHtml: `<label class="f-row"><span>备注内容（如体能状态、调整原因、休息说明）</span><textarea id="fmPlanNote" class="text-input" maxlength="200" placeholder="例如：腿略酸，降强度 5% 或改天补练">${esc(plan.note || '')}</textarea></label>`,
+        onSubmit: (dlg) => ({ note: dlg.querySelector('#fmPlanNote')?.value.trim() || '' }),
+      });
+      if (!res) return;
+      await store.putPlan({ ...plan, note: res.note });
+      ctx.toast('已更新计划备注');
+      await render();
+      return;
+    }
+    if (btn.dataset.pa === 'link' && item) {
+      const [plans, rides] = await Promise.all([store.listPlans(), store.listHistory()]);
+      const plan = plans.find((p) => p.id === item.dataset.plan);
+      if (!plan) return;
+      const recentRides = rides.slice().sort((a, b) => b.startWall.localeCompare(a.startWall)).slice(0, 30);
+      if (!recentRides.length) { ctx.toast('暂无可关联的历史骑行记录', 'warn'); return; }
+      const options = recentRides.map((r) => {
+        const dt = rideDate(r);
+        const title = r.title || r.routeName;
+        return `<option value="${esc(r.id)}">${esc(dt)} · ${esc(title)}（${fmtTime(r.elapsed)} · ${Math.round(r.avgPower || 0)} W${r.workout ? ` · ${esc(r.workout.name)}` : ''}）</option>`;
+      }).join('');
+      const res = await ctx.formDialog({
+        title: `关联已完成骑行（${plan.date}）`,
+        iconName: 'link',
+        okText: '确认关联',
+        bodyHtml: `<label class="f-row"><span>选择一条历史骑行作为本计划的完成/补练记录</span><select id="fmLinkRide" class="select-input">${options}</select></label>`,
+        onSubmit: (dlg) => ({ rideId: dlg.querySelector('#fmLinkRide')?.value || '' }),
+      });
+      if (!res?.rideId) return;
+      await store.putPlan({ ...plan, skipped: false, linkedRideId: res.rideId });
+      ctx.toast('已关联骑行记录');
+      await render();
+      ctx.onPlansChanged();
+      return;
+    }
+    if (btn.dataset.pa === 'unlink' && item) {
+      const plans = await store.listPlans();
+      const plan = plans.find((p) => p.id === item.dataset.plan);
+      if (plan) {
+        const next = { ...plan };
+        delete next.linkedRideId;
+        await store.putPlan(next);
+        ctx.toast('已解除关联');
+        await render();
+        ctx.onPlansChanged();
+      }
+      return;
+    }
     if (btn.dataset.pa === 'ride' && item) { await useWorkout(item.dataset.wid); return; }
     const rideId = (btn.dataset.pa === 'view' ? item : btn).dataset?.ride;
     if (rideId) {
@@ -207,6 +287,19 @@ export function initTraining(ctx) {
     if (l === 'copy' && row) {
       const w = findWorkout(row.dataset.id, state.library);
       await ctx.copyText(`${w.name}\n\n${w.text || workoutToText(w.steps)}`, `${w.name.replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}.txt`, '课表文本已复制');
+      return;
+    }
+    if ((l === 'exp-zwo' || l === 'exp-erg' || l === 'exp-mrc') && row) {
+      const w = findWorkout(row.dataset.id, state.library);
+      if (w) downloadWorkoutFormat(w, l.slice(4));
+      return;
+    }
+    if (l === 'ed-exp-zwo' || l === 'ed-exp-erg' || l === 'ed-exp-mrc') {
+      const { steps, errors } = parseWorkoutText($('edText')?.value || '');
+      if (errors.length || !steps.length) { ctx.toast('请先修正课表语法错误再导出', 'warn'); return; }
+      const name = ($('edName')?.value || '').trim() || 'VeloRealm课表';
+      const note = ($('edNote')?.value || '').trim();
+      downloadWorkoutFormat({ name, note, steps }, l.slice(7));
       return;
     }
     if (l === 'del' && row) {
@@ -254,6 +347,22 @@ export function initTraining(ctx) {
     ctx.toast(`已选用：${findWorkout(id, state.library)?.name}`);
   }
 
+  function downloadWorkoutFormat(workout, fmt) {
+    try {
+      const base = (workout.name || 'workout').replace(/[^\w\u4e00-\u9fa5-]+/g, '_').slice(0, 48) || 'workout';
+      let content, mime;
+      if (fmt === 'zwo') { content = exportWorkoutZwo(workout, settings.ftp); mime = 'application/xml'; }
+      else if (fmt === 'erg') { content = exportWorkoutErg(workout, settings.ftp); mime = 'text/plain'; }
+      else { content = exportWorkoutMrc(workout, settings.ftp); mime = 'text/plain'; }
+      const fileName = `${base}.${fmt}`;
+      ctx.downloadText(content, fileName, mime);
+      ctx.toast(`已导出 ${fileName}`);
+      ctx.log('info', `已导出课表 ${fileName}`);
+    } catch (err) {
+      ctx.toast(`导出失败：${err.message}`, 'err', 5000);
+    }
+  }
+
   // ---------- 课表库 ----------
   function renderLibrary() {
     const row = (w) => {
@@ -267,6 +376,11 @@ export function initTraining(ctx) {
         <div class="lib-acts">
           <button class="btn sm primary" data-l="ride">骑这个</button>
           <button class="btn sm" data-l="plan" title="安排到某一天"><span data-icon="calendar" data-size="14"></span>安排</button><input type="date" class="l-date text-input" tabindex="-1" aria-hidden="true" aria-label="选择安排日期">
+          <span class="lib-exp">
+            <button class="mini" data-l="exp-zwo" title="导出 Zwift .zwo">ZWO</button>
+            <button class="mini" data-l="exp-erg" title="按当前 FTP 导出 .erg">ERG</button>
+            <button class="mini" data-l="exp-mrc" title="按 %FTP 导出 .mrc">MRC</button>
+          </span>
           <button class="icon-btn" data-l="edit" title="${w.builtin ? '另存一份再编辑' : '编辑'}" aria-label="${w.builtin ? '另存一份再编辑' : '编辑'}"><span data-icon="pencil" data-size="14"></span></button>
           <button class="icon-btn" data-l="copy" title="复制课表文本（可发给 AI 或别处）" aria-label="复制课表文本"><span data-icon="copy" data-size="14"></span></button>
           ${w.builtin ? '' : '<button class="icon-btn danger" data-l="del" title="删除" aria-label="删除课表"><span data-icon="trash" data-size="14"></span></button>'}
@@ -312,7 +426,15 @@ export function initTraining(ctx) {
             <details class="ed-help"><summary>语法说明</summary>${SYNTAX_HELP}</details>
           </div>
         </div>
-        <div class="actions"><button class="btn" data-l="cancel">取消</button><button class="btn primary" data-l="save"><span data-icon="check"></span>保存</button></div>
+        <div class="actions">
+          <div class="ed-export">
+            <button class="btn sm" data-l="ed-exp-zwo" title="导出 .zwo"><span data-icon="download" data-size="13"></span>ZWO</button>
+            <button class="btn sm" data-l="ed-exp-erg" title="导出 .erg">ERG</button>
+            <button class="btn sm" data-l="ed-exp-mrc" title="导出 .mrc">MRC</button>
+          </div>
+          <button class="btn" data-l="cancel">取消</button>
+          <button class="btn primary" data-l="save"><span data-icon="check"></span>保存</button>
+        </div>
       </div>`;
     const preview = () => {
       editing.name = $('edName').value; editing.note = $('edNote').value; editing.text = $('edText').value;
@@ -354,7 +476,9 @@ export function initTraining(ctx) {
     ['restHr', '静息心率', 'bpm', 30, 100, ''],
     ['wPrimeKj', 'W′（无氧储备）', 'kJ', 5, 40, '用于 W′bal 曲线；常见 15–25 kJ'],
   ];
-  function renderAthlete() {
+  async function renderAthlete() {
+    const rides = await store.listHistory().catch(() => []);
+    const agg = aggregateRides(rides);
     const basis = hrBasis(settings);
     const hb = hrZoneBpm(basis);
     const ftp = settings.ftp;
@@ -366,6 +490,16 @@ export function initTraining(ctx) {
     const hz = hb ? HR_ZONES.map((z, i) => `<span><i style="background:${z.color}"></i>Z${z.z} ${z.name} ${i === 0 ? `≤${hb[0]}` : i === 4 ? `>${hb[3]}` : `${hb[i - 1] + 1}–${hb[i]}`}</span>`).join('') : '';
     const hist = [...settings.ftpHistory].reverse();
     body.innerHTML = `<div class="ath">
+      <div class="ath-block wide" style="border-top:0;padding-top:0">
+        <div class="eyebrow">跨骑行汇总（共 ${agg.total.count} 次 · 本月 ${agg.month.ym}）</div>
+        <div class="ath-summary-grid">
+          <div><span class="eyebrow">累计里程</span><b>${(agg.total.distM / 1000).toFixed(1)}<em>km</em></b><small>本月 ${(agg.month.distM / 1000).toFixed(1)} km · ${agg.month.count} 次</small></div>
+          <div><span class="eyebrow">累计爬升</span><b>${Math.round(agg.total.gainM)}<em>m</em></b><small>本月 ${Math.round(agg.month.gainM)} m</small></div>
+          <div><span class="eyebrow">累计时长</span><b>${fmtTime(agg.total.elapsedSec)}</b><small>本月 ${fmtTime(agg.month.elapsedSec)}</small></div>
+          <div><span class="eyebrow">累计做功</span><b>${Math.round(agg.total.workKj)}<em>kJ</em></b><small>本月 ${Math.round(agg.month.workKj)} kJ</small></div>
+        </div>
+        ${agg.allTimeCurve.length >= 2 ? '<canvas class="curve-chart" id="athCurveChart"></canvas>' : '<p class="hint">完成至少一次骑行后将在此展示历史最佳功率曲线。</p>'}
+      </div>
       <div class="ath-grid">${FIELDS.map(([k, label, unit, lo, hi, hint]) => `<label class="row" title="${esc(hint)}"><span>${esc(label)}${hint ? `<small>${esc(hint)}</small>` : ''}</span>
         <span class="num-input"><input data-ath="${esc(k)}" type="number" min="${lo}" max="${hi}" step="${k === 'wPrimeKj' ? 0.5 : 1}" value="${esc(settings[k] ?? '')}" placeholder="未填"><em>${esc(unit)}</em></span></label>`).join('')}</div>
       <div class="ath-side">
@@ -389,6 +523,10 @@ export function initTraining(ctx) {
         </div>
       </div>
     </div>`;
+    if (agg.allTimeCurve.length >= 2) {
+      const cv = $('athCurveChart');
+      if (cv) drawPowerCurve(cv, agg.allTimeCurve, ftp, { mainLabel: '全历史最佳' });
+    }
   }
   function onAthleteChange(input) {
     const k = input.dataset.ath;

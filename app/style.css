@@ -600,3 +600,64 @@ table.hist td { padding: 4px 12px 4px 0; }
   .comp table { font-size: 11px; }
   .week-tot { flex-direction: column; gap: 4px; }
 }
+
+/* ---------- 优先级 1/2 增量组件：控阻模式、ERG 恢复/提示语、新 FTP 提醒、记录备注、跨骑行汇总 ---------- */
+.compact-sel { width: auto; min-width: 132px; height: 30px; font-size: 12px; padding: 0 8px; }
+.field .row[hidden] { display: none; }
+.field .row small { color: var(--muted-foreground); font-size: 11px; font-weight: 400; margin-left: 4px; }
+
+.ctrl-mode-bar { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.ctrl-mode-bar .segmented { width: 100%; padding: 2px; border-radius: 999px; background: rgb(255 255 255 / .05); border: 1px solid var(--glass-border); }
+.ctrl-mode-bar .segmented button { flex: 1; height: 24px; padding: 0 6px; font-size: 11px; }
+.ctrl-adjust { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 6px; border-radius: var(--radius-input); background: rgb(255 255 255 / .04); border: 1px solid var(--glass-border); }
+.ctrl-adjust[hidden] { display: none; }
+.ctrl-adjust b { font-size: 13px; color: var(--glass-primary-text); font-variant-numeric: tabular-nums; }
+.ctrl-adjust .mini { min-height: 24px; min-width: 28px; padding: 0 6px; }
+.erg-badge.ramping { color: #7cc4f5; background: rgb(55 138 221 / .18); border-color: rgb(55 138 221 / .4); }
+.erg-badge.res { color: var(--effort); background: rgb(239 159 39 / .14); border-color: rgb(239 159 39 / .35); }
+.grade.res-active .erg-badge { display: inline-block; }
+
+.wk-cue { margin: 4px 0 6px; padding: 5px 8px; border-radius: var(--radius-input); background: rgb(91 155 255 / .14); border: 1px solid rgb(91 155 255 / .3); font-size: 12px; color: var(--foreground); line-height: 1.4; animation: fade-in .2s var(--ease-out); }
+.wk-cue[hidden] { display: none; }
+
+.ftp-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 12px; padding: 10px 12px; border-radius: var(--radius-input); background: rgb(99 153 34 / .14); border: 1px solid rgb(99 153 34 / .42); font-size: 12.5px; color: var(--foreground); }
+.ftp-banner b { color: #a7e055; }
+.ftp-banner small { display: block; font-size: 11px; color: var(--muted-foreground); margin-top: 2px; }
+
+.rec-meta-form { margin-top: 14px; padding: 12px; border-radius: 10px; background: rgb(255 255 255 / .03); border: 1px solid var(--glass-border); display: flex; flex-direction: column; gap: 8px; }
+.rec-meta-row { display: grid; grid-template-columns: 1fr 120px; gap: 8px; }
+.rec-meta-form label { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted-foreground); }
+.rec-meta-form textarea.text-input { height: 58px; padding: 8px 10px; resize: vertical; line-height: 1.45; }
+.rec-meta-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+.h-summary { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding-bottom: 8px; margin-bottom: 4px; border-bottom: 1px solid var(--glass-border); }
+.h-sum-card { padding: 8px 10px; border-radius: 10px; background: rgb(255 255 255 / .03); border: 1px solid var(--glass-border); display: flex; flex-direction: column; gap: 3px; }
+.h-sum-card b { font-size: 15px; color: var(--foreground); }
+.h-sum-card small { font-size: 11px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.h-note { grid-column: 1 / -1; font-size: 11.5px; color: var(--muted-foreground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tag.rpe { color: var(--effort); border-color: rgb(239 159 39 / .4); }
+
+.p-item.skipped { opacity: .6; border-style: dashed; }
+.p-item.skipped .p-name { text-decoration: line-through; }
+.p-note { margin-top: 4px; font-size: 11px; color: var(--glass-muted); line-height: 1.35; word-break: break-word; }
+.p-acts { flex-wrap: wrap; }
+.p-acts .mini { min-height: 24px; min-width: 24px; padding: 0 6px; font-size: 11px; }
+
+.lib-exp { display: inline-flex; gap: 2px; }
+.lib-exp .mini { min-height: 28px; min-width: 0; padding: 0 7px; font-size: 11px; }
+.ed-export { display: flex; align-items: center; gap: 6px; margin-right: auto; }
+
+.ath-summary-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-bottom: 10px; }
+.ath-summary-grid > div { padding: 8px 10px; border-radius: 10px; background: rgb(255 255 255 / .03); border: 1px solid var(--glass-border); display: flex; flex-direction: column; gap: 3px; }
+.ath-summary-grid b { font-size: 16px; color: var(--foreground); }
+.ath-summary-grid small { font-size: 11px; color: var(--muted-foreground); }
+
+dialog.form-dialog .form-fields { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+dialog.form-dialog label.f-row { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted-foreground); }
+dialog.form-dialog label.f-check { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--foreground); cursor: pointer; }
+dialog.form-dialog textarea.text-input { height: 74px; padding: 8px 10px; resize: vertical; line-height: 1.45; }
+dialog.form-dialog .file-pick-row { display: flex; align-items: center; gap: 8px; }
+dialog.form-dialog .file-name { font-size: 12px; color: var(--muted-foreground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+@media (max-width: 760px) {
+  .rec-meta-row, .ath-summary-grid { grid-template-columns: 1fr 1fr; }
+}

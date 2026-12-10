@@ -1,4 +1,4 @@
-// 网页内导入 GPX 生成路线：解析 → 每 10 m 重采样 → 高程（GPX 自带或 Terrarium 地形瓦片）
+// 网页内导入 GPX / TCX / FIT 生成路线：解析 → 每 10 m 重采样 → 高程（文件自带或 Terrarium 地形瓦片）
 // → Hampel 去尖刺 → 高斯平滑 → ±50 m 中心差分坡度。与 tools/build_route.py 同一套处理，
 // 但没有双源融合与实骑校准，结果只作个人路线使用。
 
@@ -6,6 +6,9 @@ const R_EARTH = 6371000;
 export const STEP_M = 10;
 export const SIGMA_M = 40;
 const MAX_LENGTH_M = 300000;
+const XML_ENT = { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' };
+const decodeXmlEntities = (s) => String(s ?? '').trim().replace(/&(lt|gt|quot|apos|amp);/g, (_, e) => XML_ENT[e]);
+const SEMI_TO_DEG = 180 / 2 ** 31;
 
 export function haversine(lon1, lat1, lon2, lat2) {
   const p1 = (lat1 * Math.PI) / 180, p2 = (lat2 * Math.PI) / 180;
@@ -29,8 +32,128 @@ export function parseGpx(text) {
   let points = pick('trkpt');
   if (points.length < 2) points = pick('rtept');
   const nameM = /<(?:trk|rte|metadata)\b[^>]*>[\s\S]*?<name>\s*(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?\s*<\/name>/.exec(text);
-  const ENT = { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' };
-  const name = nameM?.[1]?.trim().replace(/&(lt|gt|quot|apos|amp);/g, (_, e) => ENT[e]) || null;
+  const name = decodeXmlEntities(nameM?.[1]) || null;
+  return { name, points };
+}
+
+/** 解析 TCX（Garmin Training Center XML）：提取 Trackpoint 经纬度与可选海拔 */
+export function parseTcx(text) {
+  const s = String(text || '');
+  const points = [];
+  for (const m of s.matchAll(/<Trackpoint\b[^>]*>([\s\S]*?)<\/Trackpoint>/gi)) {
+    const body = m[1];
+    const lat = Number(/<LatitudeDegrees>\s*([-\d.eE+]+)\s*<\/LatitudeDegrees>/i.exec(body)?.[1]);
+    const lon = Number(/<LongitudeDegrees>\s*([-\d.eE+]+)\s*<\/LongitudeDegrees>/i.exec(body)?.[1]);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+    const eleM = /<AltitudeMeters>\s*([-\d.eE+]+)\s*<\/AltitudeMeters>/i.exec(body);
+    points.push({ lat, lon, ele: eleM ? Number(eleM[1]) : null });
+  }
+  const courseName = /<Course\b[^>]*>[\s\S]*?<Name>\s*(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?\s*<\/Name>/i.exec(s)?.[1];
+  const notes = /<Notes>\s*(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?\s*<\/Notes>/i.exec(s)?.[1];
+  const name = decodeXmlEntities(courseName || notes) || null;
+  return { name, points };
+}
+
+/** 轻量纯 JS 二进制 FIT 路线解析（零外部依赖）：解析 record (20) 的经纬度与海拔，兼容小端/大端与扩展字段 */
+export function parseFitRoute(rawBytes) {
+  const bytes = rawBytes instanceof Uint8Array
+    ? rawBytes
+    : rawBytes instanceof ArrayBuffer
+      ? new Uint8Array(rawBytes)
+      : Uint8Array.from(rawBytes || []);
+  if (bytes.byteLength < 14) throw new Error('不是有效的 FIT 文件（文件过短）');
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const headerSize = dv.getUint8(0);
+  if (headerSize < 12 || headerSize > bytes.byteLength) throw new Error('不是有效的 FIT 文件头');
+  const magic = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
+  if (magic !== '.FIT') throw new Error('不是有效的 FIT 文件（缺少 .FIT 标识）');
+  const dataSize = dv.getUint32(4, true);
+  const dataEnd = Math.min(bytes.byteLength, headerSize + dataSize);
+  const defs = new Map();
+  const points = [];
+  let name = null;
+  const td = new TextDecoder();
+
+  let o = headerSize;
+  while (o < dataEnd) {
+    const hdr = dv.getUint8(o++);
+    if ((hdr & 0x80) === 0 && (hdr & 0x40) !== 0) {
+      // Definition message
+      if (o + 5 > dataEnd) break;
+      const local = hdr & 0x0f;
+      const hasDev = (hdr & 0x20) !== 0;
+      o += 1; // reserved
+      const arch = dv.getUint8(o++);
+      const le = arch === 0;
+      const global = dv.getUint16(o, le);
+      o += 2;
+      const numFields = dv.getUint8(o++);
+      if (o + numFields * 3 > dataEnd) break;
+      const fields = [];
+      let bodySize = 0;
+      for (let i = 0; i < numFields; i++) {
+        const fNum = dv.getUint8(o);
+        const fSize = dv.getUint8(o + 1);
+        const fType = dv.getUint8(o + 2);
+        o += 3;
+        fields.push([fNum, fSize, fType]);
+        bodySize += fSize;
+      }
+      let devSize = 0;
+      if (hasDev) {
+        if (o >= dataEnd) break;
+        const numDev = dv.getUint8(o++);
+        if (o + numDev * 3 > dataEnd) break;
+        for (let i = 0; i < numDev; i++) {
+          devSize += dv.getUint8(o + 1);
+          o += 3;
+        }
+      }
+      defs.set(local, { global, le, fields, totalSize: bodySize + devSize });
+      continue;
+    }
+
+    const local = (hdr & 0x80) !== 0 ? ((hdr >> 5) & 0x03) : (hdr & 0x0f);
+    const def = defs.get(local);
+    if (!def || o + def.totalSize > dataEnd) break;
+    const recStart = o;
+    if (def.global === 20) {
+      let lat = null, lon = null, alt16 = null, alt32 = null;
+      let p = recStart;
+      for (const [fNum, fSize] of def.fields) {
+        if (fNum === 0 && fSize === 4) {
+          const v = dv.getInt32(p, def.le);
+          if (v !== 0x7fffffff && v !== -0x80000000) lat = v * SEMI_TO_DEG;
+        } else if (fNum === 1 && fSize === 4) {
+          const v = dv.getInt32(p, def.le);
+          if (v !== 0x7fffffff && v !== -0x80000000) lon = v * SEMI_TO_DEG;
+        } else if (fNum === 2 && fSize === 2) {
+          const v = dv.getUint16(p, def.le);
+          if (v !== 0xffff) alt16 = v / 5 - 500;
+        } else if (fNum === 78 && fSize === 4) {
+          const v = dv.getUint32(p, def.le);
+          if (v !== 0xffffffff) alt32 = v / 5 - 500;
+        }
+        p += fSize;
+      }
+      if (lat != null && lon != null && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) {
+        points.push({ lat, lon, ele: alt32 != null ? alt32 : alt16 });
+      }
+    } else if (!name && (def.global === 31 || def.global === 26)) {
+      const targetField = def.global === 31 ? 5 : 8;
+      let p = recStart;
+      for (const [fNum, fSize] of def.fields) {
+        if (fNum === targetField && fSize > 0) {
+          const raw = bytes.subarray(p, p + fSize);
+          const nul = raw.indexOf(0);
+          const s = td.decode(nul >= 0 ? raw.subarray(0, nul) : raw).trim();
+          if (s) name = s;
+        }
+        p += fSize;
+      }
+    }
+    o = recStart + def.totalSize;
+  }
   return { name, points };
 }
 
@@ -117,30 +240,30 @@ function fillGaps(ele) {
 }
 
 /**
- * 由 GPX 文本生成路线 JSON（schema velorealm.route/1）。
- * @param {string} text GPX
- * @param {{name?: string, demElevation?: (pts) => Promise<number[]>, preferDem?: boolean}} opt
- *   demElevation：取地形高程的函数（浏览器里用 Terrarium 瓦片）；GPX 自带高程不足 80% 或 preferDem 时使用
+ * 由解析后的轨迹点生成路线 JSON（schema velorealm.route/1），供 GPX / TCX / FIT 共用。
  */
-export async function buildRouteFromGpx(text, opt = {}) {
-  const gpx = parseGpx(text);
-  if (gpx.points.length < 2) throw new Error('GPX 里没有轨迹点（trkpt）或路线点（rtept）');
-  // 高程覆盖率按原始点判断；够用时先在原始点上插补缺口，再重采样（否则一个缺口会让两侧整段都缺）
-  const hasEle = gpx.points.filter((p) => p.ele != null).length / gpx.points.length;
-  const useGpxEle = hasEle >= 0.8 && !opt.preferDem;
-  if (useGpxEle) {
-    const filled = fillGaps(gpx.points.map((p) => p.ele));
-    gpx.points = gpx.points.map((p, i) => ({ ...p, ele: filled[i] }));
+export async function buildRouteFromPoints(parsed, opt = {}) {
+  const fmt = opt.format || 'GPX';
+  let rawPoints = Array.isArray(parsed?.points) ? parsed.points : [];
+  if (rawPoints.length < 2) {
+    throw new Error(fmt === 'GPX' ? 'GPX 里没有轨迹点（trkpt）或路线点（rtept）' : `${fmt} 文件里没有足够的 GPS 轨迹点`);
   }
-  const { pts, dist } = resample(gpx.points);
+  // 高程覆盖率按原始点判断；够用时先在原始点上插补缺口，再重采样（否则一个缺口会让两侧整段都缺）
+  const hasEle = rawPoints.filter((p) => p.ele != null && Number.isFinite(p.ele)).length / rawPoints.length;
+  const useFileEle = hasEle >= 0.8 && !opt.preferDem;
+  if (useFileEle) {
+    const filled = fillGaps(rawPoints.map((p) => (Number.isFinite(p.ele) ? p.ele : null)));
+    rawPoints = rawPoints.map((p, i) => ({ ...p, ele: filled[i] }));
+  }
+  const { pts, dist } = resample(rawPoints);
   const L = dist[dist.length - 1];
   if (L < 200) throw new Error(`路线太短（${Math.round(L)} m）`);
   if (L > MAX_LENGTH_M) throw new Error(`路线太长（${(L / 1000).toFixed(0)} km，上限 ${MAX_LENGTH_M / 1000} km）`);
 
   let raw, source;
-  if (useGpxEle) { raw = pts.map((p) => p.ele); source = 'GPX 自带高程'; }
+  if (useFileEle) { raw = pts.map((p) => p.ele); source = `${fmt} 自带高程`; }
   else if (opt.demElevation) { raw = await opt.demElevation(pts); source = 'Terrarium z14 地形瓦片'; }
-  else throw new Error('GPX 没有高程，且当前环境取不到地形数据');
+  else throw new Error(`${fmt} 没有高程，且当前环境取不到地形数据`);
 
   const { values: clean, replaced } = hampel(raw);
   const ele = gaussianSmooth(clean, dist, SIGMA_M);
@@ -148,19 +271,97 @@ export async function buildRouteFromGpx(text, opt = {}) {
   let gain = 0;
   for (let i = 1; i < ele.length; i++) gain += Math.max(0, ele[i] - ele[i - 1]);
   const loop = haversine(pts[0].lon, pts[0].lat, pts.at(-1).lon, pts.at(-1).lat) < 150 && L > 1000;
-  const name = (opt.name || gpx.name || opt.fallbackName || '导入的路线').slice(0, 40);
-  const id = `u-${Date.now().toString(36)}`;
+  const name = String(opt.name || parsed?.name || opt.fallbackName || '导入的路线').trim().slice(0, 40) || '导入的路线';
+  const id = `u-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e4).toString(36)}`;
   return {
     schema: 'velorealm.route/1', id, name, region: '我导入的', type: loop ? 'loop' : 'custom', imported: true,
-    description: `由 GPX 导入（${new Date().toLocaleDateString()}）`, built: new Date().toISOString().slice(0, 10),
+    description: `由 ${fmt} 导入（${new Date().toLocaleDateString()}）`, built: new Date().toISOString().slice(0, 10),
     processing: { step_m: STEP_M, smooth_sigma_m: SIGMA_M, grade_half_span_m: 50, elevation: source, spike_points: replaced, calibrated: false },
     summary: { length_m: Math.round(L * 10) / 10, gain_m: Math.round(gain * 10) / 10, net_m: Math.round((ele.at(-1) - ele[0]) * 10) / 10 },
     segments: [{ id: 'all', name: '全程', timed: true, start_m: 0, end_m: Math.round(L * 10) / 10 }],
-    attribution: ['用户导入的 GPX', ...(source.startsWith('Terrarium') ? ['Elevation: Mapzen/AWS Terrain Tiles (Terrarium)'] : [])],
+    attribution: [`用户导入的 ${fmt}`, ...(source.startsWith('Terrarium') ? ['Elevation: Mapzen/AWS Terrain Tiles (Terrarium)'] : [])],
     points: {
       fields: ['d', 'lat', 'lon', 'ele', 'grade'],
       data: pts.map((p, i) => [Math.round(dist[i] * 10) / 10, Math.round(p.lat * 1e6) / 1e6, Math.round(p.lon * 1e6) / 1e6, Math.round(ele[i] * 10) / 10, Math.round(grade[i] * 10) / 10]),
     },
+  };
+}
+
+/** 由 GPX 文本生成路线 JSON（schema velorealm.route/1） */
+export async function buildRouteFromGpx(text, opt = {}) {
+  return buildRouteFromPoints(parseGpx(text), { ...opt, format: 'GPX' });
+}
+
+/** 由 TCX 文本生成路线 JSON（schema velorealm.route/1） */
+export async function buildRouteFromTcx(text, opt = {}) {
+  return buildRouteFromPoints(parseTcx(text), { ...opt, format: 'TCX' });
+}
+
+/** 由 FIT 二进制生成路线 JSON（schema velorealm.route/1） */
+export async function buildRouteFromFit(bytes, opt = {}) {
+  return buildRouteFromPoints(parseFitRoute(bytes), { ...opt, format: 'FIT' });
+}
+
+/** 按扩展名导入路线文件：支持 .gpx / .tcx / .fit */
+export async function buildRouteFromFile(fileName, content, opt = {}) {
+  const ext = (/\.(\w+)$/.exec(String(fileName || ''))?.[1] || '').toLowerCase();
+  const fallbackName = opt.fallbackName || String(fileName || '').replace(/\.\w+$/, '');
+  if (ext === 'fit') return buildRouteFromFit(content, { ...opt, fallbackName });
+  if (ext === 'tcx') return buildRouteFromTcx(typeof content === 'string' ? content : new TextDecoder().decode(content), { ...opt, fallbackName });
+  if (ext === 'gpx' || !ext) return buildRouteFromGpx(typeof content === 'string' ? content : new TextDecoder().decode(content), { ...opt, fallbackName });
+  throw new Error(`不支持的路线文件格式（.${ext}），请使用 .gpx、.tcx 或 .fit`);
+}
+
+/** 将路线点位、坡度、爬升与分段完全反转，生成反向骑行路线 JSON */
+export function reverseRouteJson(json, { newId = false } = {}) {
+  const fields = json?.points?.fields || [];
+  const data = json?.points?.data || [];
+  if (data.length < 2) throw new Error('路线点位不足，无法反转');
+  const iD = fields.indexOf('d');
+  const iEle = fields.indexOf('ele');
+  const iG = fields.indexOf('grade');
+  const L = data[data.length - 1][iD];
+  const revData = [];
+  for (let k = 0; k < data.length; k++) {
+    const src = data[data.length - 1 - k];
+    const row = src.slice();
+    row[iD] = Math.max(0, Math.round((L - src[iD]) * 10) / 10);
+    if (k > 0 && row[iD] <= revData[k - 1][iD]) row[iD] = Math.round((revData[k - 1][iD] + 0.1) * 10) / 10;
+    if (iG >= 0) row[iG] = Math.round(-(src[iG] || 0) * 10) / 10 + 0;
+    revData.push(row);
+  }
+  const newL = revData[revData.length - 1][iD];
+  let gain = 0;
+  for (let i = 1; i < revData.length; i++) {
+    const de = revData[i][iEle] - revData[i - 1][iEle];
+    if (de > 0) gain += de;
+  }
+  const net = revData[revData.length - 1][iEle] - revData[0][iEle];
+  const segments = (json.segments || []).slice().reverse().map((s) => ({
+    ...s,
+    start_m: Math.max(0, Math.round((L - s.end_m) * 10) / 10),
+    end_m: Math.min(newL, Math.round((L - s.start_m) * 10) / 10),
+  }));
+  const baseName = String(json.name || '导入的路线').trim();
+  const nextName = baseName.endsWith('（反向）')
+    ? baseName.slice(0, -4)
+    : `${baseName.slice(0, 36)}（反向）`;
+  const id = newId ? `u-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e4).toString(36)}` : json.id;
+  return {
+    ...json,
+    id,
+    name: nextName,
+    reversed: !json.reversed,
+    imported: newId ? true : json.imported,
+    region: newId ? '我导入的' : json.region,
+    summary: {
+      ...(json.summary || {}),
+      length_m: Math.round(newL * 10) / 10,
+      gain_m: Math.round(gain * 10) / 10,
+      net_m: Math.round(net * 10) / 10,
+    },
+    segments,
+    points: { ...json.points, data: revData },
   };
 }
 

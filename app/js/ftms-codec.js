@@ -1,5 +1,5 @@
-// FTMS（Fitness Machine Service, 0x1826）与心率（0x180D）的纯编解码函数，不依赖浏览器，可在 Node 中测试。
-// 规范：Bluetooth SIG FTMS v1.0（Indoor Bike Data 4.9；Control Point 4.16；Feature 4.3）。
+// FTMS（Fitness Machine Service, 0x1826）、心率（0x180D）与独立功率计 CPS（0x1818）的纯编解码函数，不依赖浏览器，可在 Node 中测试。
+// 规范：Bluetooth SIG FTMS v1.0（Indoor Bike Data 4.9；Control Point 4.16；Feature 4.3）；CPS v1.1（0x2A63）。
 
 export const UUID = {
   FTMS_SERVICE: 0x1826,
@@ -12,6 +12,8 @@ export const UUID = {
   MACHINE_STATUS: 0x2ada,
   HR_SERVICE: 0x180d,
   HR_MEASUREMENT: 0x2a37,
+  CPS_SERVICE: 0x1818,
+  CPS_MEASUREMENT: 0x2a63,
 };
 
 export const OP = {
@@ -33,6 +35,14 @@ const clampInt = (v, lo, hi) => Math.max(lo, Math.min(hi, Math.round(v)));
 export const encodeRequestControl = () => new Uint8Array([OP.REQUEST_CONTROL]);
 /** 0x07 开始/恢复 */
 export const encodeStart = () => new Uint8Array([OP.START_RESUME]);
+
+/** 0x04 目标阻力挡，单位 0.1，sint16 */
+export function encodeTargetResistance(level) {
+  const b = new DataView(new ArrayBuffer(3));
+  b.setUint8(0, OP.SET_TARGET_RESISTANCE);
+  b.setInt16(1, clampInt((Number(level) || 0) * 10, -32768, 32767), true);
+  return new Uint8Array(b.buffer);
+}
 
 /** 0x05 目标功率（ERG），单位 W，sint16 */
 export function encodeTargetPower(watts) {
@@ -80,6 +90,16 @@ export function parseFeature(dv) {
     resistanceTarget: !!(target & (1 << 2)),
     powerTarget: !!(target & (1 << 3)),
     simulation: !!(target & (1 << 13)),
+  };
+}
+
+/** 解析 Supported Resistance Level Range（0x2AD6：sint16 min, sint16 max, uint16 step，单位 0.1） */
+export function parseResistanceRange(dv) {
+  if (!dv || dv.byteLength < 6) return null;
+  return {
+    min: dv.getInt16(0, true) / 10,
+    max: dv.getInt16(2, true) / 10,
+    step: dv.getUint16(4, true) / 10,
   };
 }
 
@@ -134,6 +154,57 @@ export function encodeIndoorBikeData({ speedKmh, cadence, power, heartRate }) {
 export function parseHeartRate(dv) {
   const flags = dv.getUint8(0);
   return (flags & 1) ? dv.getUint16(1, true) : dv.getUint8(1);
+}
+
+/**
+ * 解析标准蓝牙功率计 Cycling Power Measurement（0x2A63）。
+ * 必含：flags (uint16) + instantaneousPower (sint16 W)；可选曲柄圈数（bit 5）用于推算踏频。
+ */
+export function parseCyclingPowerMeasurement(dv) {
+  if (!dv || dv.byteLength < 4) return null;
+  const flags = dv.getUint16(0, true);
+  const power = dv.getInt16(2, true);
+  const len = dv.byteLength;
+  const out = { flags, power };
+  let o = 4;
+  if ((flags & (1 << 0)) && o + 1 <= len) { out.balancePct = dv.getUint8(o) / 2; o += 1; }
+  if ((flags & (1 << 2)) && o + 2 <= len) { out.accumulatedTorque = dv.getUint16(o, true) / 32; o += 2; }
+  if ((flags & (1 << 4)) && o + 6 <= len) {
+    out.wheelRevs = dv.getUint32(o, true);
+    out.wheelEventTime = dv.getUint16(o + 4, true);
+    o += 6;
+  }
+  if ((flags & (1 << 5)) && o + 4 <= len) {
+    out.crankRevs = dv.getUint16(o, true);
+    out.crankEventTime = dv.getUint16(o + 2, true);
+    o += 4;
+  }
+  return out;
+}
+
+/** 构造 Cycling Power Measurement 包（供测试使用） */
+export function encodeCyclingPowerMeasurement({ power = 0, crankRevs = null, crankEventTime = null } = {}) {
+  const hasCrank = crankRevs != null && crankEventTime != null;
+  const flags = hasCrank ? (1 << 5) : 0;
+  const b = new DataView(new ArrayBuffer(hasCrank ? 8 : 4));
+  b.setUint16(0, flags, true);
+  b.setInt16(2, clampInt(power, -32768, 32767), true);
+  if (hasCrank) {
+    b.setUint16(4, crankRevs & 0xffff, true);
+    b.setUint16(6, crankEventTime & 0xffff, true);
+  }
+  return b;
+}
+
+/** 由相邻两次 CPS 曲柄事件推算踏频（rpm），处理 16 位无符号回绕 */
+export function computeCrankCadence(prev, curr) {
+  if (!prev || !curr || prev.crankRevs == null || curr.crankRevs == null || prev.crankEventTime == null || curr.crankEventTime == null) return null;
+  const dRevs = (curr.crankRevs - prev.crankRevs) & 0xffff;
+  const dTime = (curr.crankEventTime - prev.crankEventTime) & 0xffff;
+  if (dRevs === 0 || dTime === 0) return null;
+  const rpm = (dRevs / (dTime / 1024)) * 60;
+  if (!Number.isFinite(rpm) || rpm < 0 || rpm > 250) return null;
+  return Math.round(rpm * 10) / 10;
 }
 
 export const hex = (u8) => Array.from(u8, (x) => x.toString(16).padStart(2, '0')).join(' ');
