@@ -29,16 +29,20 @@
     <select id="routeSel" aria-label="选择路线"></select>
     <span data-icon="chevron-down" class="chev"></span>
   </label>
+  <button class="pill" id="btnRouteLib" title="打开路线库：查看爬坡剖面、PB、离线缓存与从 VeloTrace 导入实骑路线"><span data-icon="route"></span><span class="lbl">路线库</span></button>
   <span class="divider"></span>
   <button class="pill device" id="btnTrainer" title="连接蓝牙 FTMS 骑行台"><span class="status-dot"></span><span class="dev-ic" data-icon="bluetooth"></span><span class="lbl">骑行台</span></button>
   <button class="pill device" id="btnHr" title="连接蓝牙心率带"><span class="status-dot"></span><span class="dev-ic" data-icon="heart"></span><span class="lbl">心率带</span></button>
   <button class="pill device" id="btnPm" title="连接独立蓝牙功率计（作为主功率源，保留骑行台控阻）"><span class="status-dot"></span><span class="dev-ic" data-icon="gauge"></span><span class="lbl">功率计</span></button>
+  <button class="pill device" id="btnCsc" title="连接独立蓝牙踏频/速度计（CSC 0x1816）"><span class="status-dot"></span><span class="dev-ic" data-icon="repeat"></span><span class="lbl">踏频计</span></button>
   <button class="pill device" id="btnSim" title="没有骑行台时用键盘模拟"><span class="status-dot"></span><span class="dev-ic" data-icon="keyboard"></span><span class="lbl">键盘模拟</span></button>
+  <button class="pill vt-form-badge" id="vtFormBadge" hidden title="来自本机 VeloTrace 的当日体能状态（点击打开运动员页）"></button>
 </header>
 
 <!-- 顶部右：地图与设置 -->
 <nav class="toolbar right glass glass-liquid" aria-label="视图与工具">
   <div class="segmented" id="camModes" role="radiogroup" aria-label="镜头">
+    <button data-mode="first-person" role="radio" aria-checked="false" title="第一人称贴地视角（74° 前瞻）"><span data-icon="eye"></span><span class="lbl">第一人称</span></button>
     <button data-mode="chase" role="radio" aria-checked="true" title="跟随骑手（3D 追尾）"><span data-icon="video"></span><span class="lbl">跟随</span></button>
     <button data-mode="overhead" role="radio" aria-checked="false" title="俯视跟随，北朝上"><span data-icon="compass"></span><span class="lbl">俯视</span></button>
     <button data-mode="free" role="radio" aria-checked="false" title="自由浏览（拖动地图时自动切换）"><span data-icon="map"></span><span class="lbl">自由</span></button>
@@ -50,6 +54,7 @@
     <button class="icon-btn" id="btnBasemap" title="底图" aria-label="切换地图底图" aria-haspopup="menu" aria-expanded="false"><span data-icon="layers"></span></button>
     <div class="menu" id="basemapMenu" role="menu"></div>
   </div>
+  <button class="icon-btn" id="btnShortcuts" title="快捷键帮助（?）" aria-label="打开快捷键帮助"><span data-icon="help-circle"></span></button>
   <div class="menu-wrap">
     <button class="icon-btn" id="btnSettings" title="骑行设置" aria-label="打开骑行设置" aria-haspopup="menu" aria-expanded="false"><span data-icon="settings-2"></span></button>
     <div class="menu settings" id="settingsMenu">
@@ -75,10 +80,19 @@
         <label class="row"><span>FTP</span><span class="num-input"><input id="ftp" type="number" min="50" max="600" value="200"><em>W</em></span></label>
         <label class="row" title="3 秒滑动平均可消除功率个位剧烈跳动；底层物理与导出文件仍记录真实瞬时功率"><span>功率 3 秒平滑</span><input id="powerSmooth" type="checkbox" checked></label>
         <label class="row" title="训练课表换段前 3-2-1 倒计时与换步提示音"><span>换段提示音</span><input id="audioOn" type="checkbox" checked></label>
+        <div class="vol-row">
+          <div class="field-head" style="margin-bottom:2px"><span>提示与语音音量</span><b id="audioVolVal">70%</b></div>
+          <input id="audioVol" type="range" min="0" max="100" step="5" value="70">
+        </div>
+        <label class="row" title="使用系统中文语音播报课表换步目标、爬坡与剩余距离"><span>中文语音播报</span><input id="voiceOn" type="checkbox"></label>
+        <label class="row" title="在左侧功率卡片展示 NP、IF、TSS、做功 kJ 与 W′bal"><span>高阶实时 HUD</span><input id="advHudOn" type="checkbox" checked></label>
         <label class="row"><span>自动暂停（停踩且停下时停表）</span><input id="autoPause" type="checkbox" checked></label>
         <label class="row"><span>领骑员 / 幽灵</span><select id="pacerMode" class="select-input compact-sel" aria-label="选择领骑员模式"><option value="off">关闭</option><option value="pb">本路线 PB 幽灵</option><option value="wkg">目标 W/kg 领骑</option></select></label>
         <label class="row" id="pacerWkgRow" hidden><span>领骑配速 <small id="pacerWattsHint">175 W</small></span><span class="num-input"><input id="pacerWkg" type="number" min="0.5" max="8" step="0.1" value="2.5"><em>W/kg</em></span></label>
       </div>
+      <button class="menu-item" id="btnSpindown" title="通过 FTMS 0x13 校准骑行台功率/阻力精度"><span data-icon="wrench"></span>Spindown 校准…</button>
+      <button class="menu-item" id="btnPrecacheRoute" title="将当前路线沿线影像与 3D 地形瓦片缓存到本机，断网可骑"><span data-icon="hard-drive"></span>离线预缓存当前路线</button>
+      <button class="menu-item" id="btnClearTileCache" title="清理所有已缓存的离线地图与地形瓦片"><span data-icon="trash"></span>清理离线地图缓存 <small id="tileCacheSize" style="margin-left:auto"></small></button>
       <button class="menu-item" id="btnImport" title="支持 GPX / TCX / FIT，可选强制 DEM 地形高程；全部在本机处理不上传"><span data-icon="upload"></span>导入路线（GPX / TCX / FIT）…</button>
       <button class="menu-item" id="btnRenameRoute" hidden><span data-icon="pencil"></span>重命名导入路线…</button>
       <button class="menu-item" id="btnReverseRoute" hidden><span data-icon="arrow-left-right"></span>反向骑行路线…</button>
@@ -140,6 +154,22 @@
     <div class="kpi"><span class="eyebrow"><i class="swatch hr"></i>心率</span><span><b id="mHr">--</b><em>bpm</em></span></div>
     <div class="kpi"><span class="eyebrow"><i class="swatch spd"></i>速度</span><span><b id="mSpeed">0.0</b><em>km/h</em></span></div>
     <div class="kpi"><span class="eyebrow"><i class="swatch ele"></i>海拔</span><span><b id="mEle">0</b><em>m</em></span></div>
+  </div>
+  <div class="adv-hud" id="advHud">
+    <div class="adv-hud-head">
+      <span class="eyebrow">实时负荷</span>
+      <button class="mode-chip" id="btnAdvHudToggle" title="折叠或展开实时高阶指标（NP/IF/TSS/kJ/W′bal）">收起</button>
+    </div>
+    <div class="adv-hud-grid" id="advHudGrid">
+      <div class="adv-cell" title="标准化功率（需满 30 秒）"><span>NP</span><b id="hudNp">--</b></div>
+      <div class="adv-cell" title="强度系数 IF = NP / FTP"><span>IF</span><b id="hudIf">--</b></div>
+      <div class="adv-cell" title="实时训练负荷 TSS"><span>TSS</span><b id="hudTss">--</b></div>
+      <div class="adv-cell" title="累计机械做功"><span>做功</span><b id="hudKj">0</b></div>
+      <div class="adv-cell wide" id="hudWbalCell" title="无氧能量储备余量 W′bal">
+        <div class="wbal-row"><span>W′bal</span><b id="hudWbal">20.0<em>kJ</em></b></div>
+        <div class="wbal-track"><i id="hudWbalBar" style="width:100%"></i></div>
+      </div>
+    </div>
   </div>
 </section>
 
@@ -205,6 +235,9 @@
 <!-- 原生模态确认框与表单弹窗（顶层渲染，不阻塞物理与 BLE 计时器） -->
 <dialog class="confirm-dialog" id="confirmModal" aria-labelledby="confirmTitle" aria-describedby="confirmBody"></dialog>
 <dialog class="confirm-dialog form-dialog" id="formModal" aria-labelledby="formModalTitle"></dialog>
+<dialog class="confirm-dialog route-lib-dialog" id="routeLibModal" aria-labelledby="routeLibTitle"></dialog>
+<dialog class="confirm-dialog spindown-dialog" id="spindownModal" aria-labelledby="spindownTitle"></dialog>
+<dialog class="confirm-dialog shortcuts-dialog" id="shortcutsModal" aria-labelledby="shortcutsTitle"></dialog>
 
 <!-- 设备日志抽屉 -->
 <aside class="drawer glass" id="drawer" aria-label="设备日志">

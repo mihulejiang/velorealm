@@ -307,6 +307,11 @@ const CHOOSER_ROLES = {
     title: '选择功率计',
     emptyHint: '正在搜索附近的蓝牙功率计…请转动曲柄唤醒功率计。',
   },
+  csc: {
+    role: 'csc',
+    title: '选择踏频/速度计',
+    emptyHint: '正在搜索附近的蓝牙踏频/速度计（CSC）…请转动曲柄或车轮唤醒传感器。',
+  },
 }
 
 function getBluetoothChooserMeta(role) {
@@ -320,6 +325,8 @@ function getBluetoothChooserMeta(role) {
 
 module.exports = {
   RELEASES_API,
+  SAFE_ID_RE,
+  parseLoopbackHttpUrl,
   compareVersions,
   getVeloTraceInstancePath,
   parseVeloTraceInstance,

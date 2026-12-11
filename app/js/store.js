@@ -147,7 +147,7 @@ const isNonEmptyStr = (v) => typeof v === 'string' && v.trim().length > 0;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const WORKOUT_KINDS = new Set(['fixed', 'range', 'ramp', 'free']);
 const BASEMAP_IDS = new Set(['satellite', 'topo', 'dark']);
-const CAMERA_MODES = new Set(['chase', 'overhead', 'free']);
+const CAMERA_MODES = new Set(['first-person', 'chase', 'overhead', 'free']);
 const PACER_MODES = new Set(['off', 'pb', 'wkg']);
 const CONTROL_MODES = new Set(['sim', 'erg', 'res']);
 
@@ -236,6 +236,9 @@ function sanitizeSettings(raw) {
   bool('ghost');
   bool('powerSmooth');
   bool('audio');
+  num('audioVolume', 0, 100);
+  bool('voice');
+  bool('advHud');
   bool('terrain');
   if (typeof raw.basemap === 'string' && BASEMAP_IDS.has(raw.basemap)) out.basemap = raw.basemap;
   if (typeof raw.camera === 'string' && CAMERA_MODES.has(raw.camera)) out.camera = raw.camera;
@@ -248,7 +251,7 @@ function sanitizeSettings(raw) {
   if (raw.routeId === null || isNonEmptyStr(raw.routeId)) out.routeId = raw.routeId;
   if (isPlainObj(raw.devices)) {
     const devs = {};
-    for (const k of ['ftms', 'hr', 'pm']) {
+    for (const k of ['ftms', 'hr', 'pm', 'csc']) {
       const d = raw.devices[k];
       if (isPlainObj(d) && (isNonEmptyStr(d.id) || isNonEmptyStr(d.name))) {
         devs[k] = { id: isNonEmptyStr(d.id) ? d.id.slice(0, 128) : '', name: isNonEmptyStr(d.name) ? d.name.slice(0, 80) : '' };

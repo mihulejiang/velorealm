@@ -17,7 +17,8 @@ const T = {
 const MSG = {
   file_id: [0, [[0, 'enum', 'type'], [1, 'uint16', 'manufacturer'], [2, 'uint16', 'product'], [3, 'uint32z', 'serial_number'], [4, 'uint32', 'time_created']]],
   device_info: [23, [[253, 'uint32', 'timestamp'], [0, 'uint8', 'device_index'], [1, 'uint8', 'device_type'], [2, 'uint16', 'manufacturer'],
-    [3, 'uint32z', 'serial_number'], [4, 'uint16', 'product'], [5, 'uint16', 'software_version'], [25, 'enum', 'source_type']]],
+    [3, 'uint32z', 'serial_number'], [4, 'uint16', 'product'], [5, 'uint16', 'software_version'], [25, 'enum', 'source_type'],
+    [27, 'string', 'product_name', 16]]],
   event: [21, [[253, 'uint32', 'timestamp'], [0, 'enum', 'event'], [1, 'enum', 'event_type']]],
   record: [20, [[253, 'uint32', 'timestamp'], [0, 'sint32', 'position_lat'], [1, 'sint32', 'position_long'], [2, 'uint16', 'altitude'],
     [3, 'uint8', 'heart_rate'], [4, 'uint8', 'cadence'], [5, 'uint32', 'distance'], [6, 'uint16', 'speed'], [7, 'uint16', 'power']]],
@@ -165,7 +166,7 @@ export function rideToFit(ride, { ftp = null, workout = null, utcOffsetMinutes =
   const steps = workout?.steps?.length ? workout.steps : null;
 
   w.message('file_id', { type: 4, manufacturer: 255, product: 0, serial_number: serial, time_created: t0 });
-  w.message('device_info', { timestamp: t0, device_index: 0, device_type: 0, manufacturer: 255, serial_number: serial, product: 0, software_version: 10, source_type: 5 });
+  w.message('device_info', { timestamp: t0, device_index: 0, device_type: 0, manufacturer: 255, serial_number: serial, product: 0, software_version: 10, source_type: 5, product_name: 'VeloRealm' });
   if (steps) {
     w.message('workout', { sport: 2, sub_sport: 58, num_valid_steps: steps.length, wkt_name: workout.name });
     steps.forEach((st, i) => {

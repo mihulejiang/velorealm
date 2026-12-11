@@ -1,0 +1,143 @@
+name: CI & Desktop Release
+
+# PR 与推送 main 时执行全量语法检查与单元测试；
+# 手动触发（workflow_dispatch）或推送 v* 标签时在 macOS 与 Windows 构建桌面安装包并上传 artifact，
+# 标签触发时生成或更新 GitHub Draft Release，由维护者核对后手动发布。
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Syntax & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Syntax check (.js / .mjs)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in app/js/*.js app/test/*.mjs desktop/electron/*.js desktop/electron/test/*.js; do
+            node --check "$f"
+          done
+
+      - name: Run app tests
+        run: npm --prefix app test
+
+      - name: Run desktop shell tests
+        run: npm --prefix desktop/electron test
+
+  build:
+    name: Build (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, windows-latest]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify release tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PKG_VER="$(node -p "require('./desktop/electron/package.json').version")"
+          if [ "$TAG_VER" != "$PKG_VER" ]; then
+            echo "Version mismatch: tag=$TAG_VER package.json=$PKG_VER" >&2
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Inno Setup (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $isccPath = "C:\Program Files (x86)\Inno Setup 6"
+          if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            if (Test-Path "$isccPath\ISCC.exe") {
+              $isccPath | Out-File -FilePath $env:GITHUB_PATH -Append
+            } else {
+              choco install innosetup --yes --no-progress
+              $isccPath | Out-File -FilePath $env:GITHUB_PATH -Append
+            }
+          }
+
+      - name: Build desktop installer
+        shell: bash
+        run: python desktop/build.py
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: velorealm-desktop-${{ runner.os }}
+          path: |
+            build/desktop/*.dmg
+            build/desktop/*-setup.exe
+          if-no-files-found: error
+
+  release:
+    name: Draft GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download installers
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create or update draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --draft --title "VeloRealm $TAG" --generate-notes
+          fi

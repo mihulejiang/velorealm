@@ -38,7 +38,7 @@ export function formatDuration(sec) {
 }
 
 // ---------- 文本语法 ----------
-/** 解析一行步骤（不含开头的 “-”）。返回 { step } 或 { error } */
+/** 解析一行步骤（不含开头的 “-”）。仅采纳首个时长与首个目标功率/踏频/强度 token，防止步骤名称中的数字/百分号篡改目标。 */
 function parseStepLine(body, header) {
   const tokens = body.trim().split(/\s+/).filter(Boolean);
   let dur = null, kind = null, unit = null, a = null, b = null, cad = null, ramp = false, intensity = null;
@@ -47,15 +47,15 @@ function parseStepLine(body, header) {
     let m;
     const d = dur == null ? parseDuration(tok) : null;
     if (d != null) { dur = d; continue; }
-    if (/^ramp$/i.test(tok)) { ramp = true; continue; }
-    if (/^(freeride|free|自由骑)$/i.test(tok)) { kind = 'free'; continue; }
-    if ((m = /^(\d+(?:\.\d+)?)%?-(\d+(?:\.\d+)?)%$/.exec(tok))) { unit = 'pct'; a = +m[1]; b = +m[2]; kind = 'range'; continue; }
-    if ((m = /^(\d+(?:\.\d+)?)%$/.exec(tok))) { unit = 'pct'; a = b = +m[1]; kind = 'fixed'; continue; }
-    if ((m = /^(\d+)w?-(\d+)w$/i.exec(tok))) { unit = 'w'; a = +m[1]; b = +m[2]; kind = 'range'; continue; }
-    if ((m = /^(\d+)w$/i.exec(tok))) { unit = 'w'; a = b = +m[1]; kind = 'fixed'; continue; }
-    if ((m = /^z([1-7])$/i.exec(tok))) { unit = 'pct'; [a, b] = ZONE_PCT[+m[1]]; kind = 'range'; continue; }
-    if ((m = /^(\d+)(?:-(\d+))?rpm$/i.exec(tok))) { cad = [+m[1], +(m[2] ?? m[1])]; continue; }
-    if ((m = /^intensity=(\w+)$/i.exec(tok))) {
+    if (!kind && !ramp && /^ramp$/i.test(tok)) { ramp = true; continue; }
+    if (!kind && /^(freeride|free|自由骑)$/i.test(tok)) { kind = 'free'; continue; }
+    if (!kind && (m = /^(\d+(?:\.\d+)?)%?-(\d+(?:\.\d+)?)%$/.exec(tok))) { unit = 'pct'; a = +m[1]; b = +m[2]; kind = 'range'; continue; }
+    if (!kind && (m = /^(\d+(?:\.\d+)?)%$/.exec(tok))) { unit = 'pct'; a = b = +m[1]; kind = 'fixed'; continue; }
+    if (!kind && (m = /^(\d+)w?-(\d+)w$/i.exec(tok))) { unit = 'w'; a = +m[1]; b = +m[2]; kind = 'range'; continue; }
+    if (!kind && (m = /^(\d+)w$/i.exec(tok))) { unit = 'w'; a = b = +m[1]; kind = 'fixed'; continue; }
+    if (!kind && (m = /^z([1-7])$/i.exec(tok))) { unit = 'pct'; [a, b] = ZONE_PCT[+m[1]]; kind = 'range'; continue; }
+    if (!cad && (m = /^(\d+)(?:-(\d+))?rpm$/i.exec(tok))) { cad = [+m[1], +(m[2] ?? m[1])]; continue; }
+    if (!intensity && (m = /^intensity=(\w+)$/i.exec(tok))) {
       intensity = INTENSITY_TAGS[m[1].toLowerCase()] ?? null;
       if (!intensity) return { error: `不认识的 intensity：${m[1]}` };
       continue;
@@ -155,11 +155,18 @@ function stepLine(s) {
     else t.push(`${num(s.a)}${sfx}`);
   }
   if (s.cad) t.push(s.cad[0] === s.cad[1] ? `${s.cad[0]}rpm` : `${s.cad[0]}-${s.cad[1]}rpm`);
-  if (s.label) t.push(s.label);
-  if (s.intensity !== 'active' && intensityFromText(s.label) !== s.intensity) t.push(`intensity=${s.intensity}`);
+  const cleanLabel = String(s.label || '').replace(/[\r\n]+/g, ' ').trim();
+  if (cleanLabel) t.push(cleanLabel);
+  if (s.intensity !== 'active' && intensityFromText(cleanLabel) !== s.intensity) t.push(`intensity=${s.intensity}`);
   const head = `- ${t.join(' ')}`;
   if (!s.cues?.length) return head;
-  const cueLines = s.cues.map((c) => `> ${c.offset > 0 ? `${formatDuration(c.offset)} ` : ''}${c.text}`);
+  const cueLines = s.cues.map((c) => {
+    const cleanCue = String(c.text || '').replace(/[\r\n]+/g, ' ').trim();
+    const firstTok = cleanCue.split(/\s+/)[0] || '';
+    const needZeroPrefix = !(c.offset > 0) && parseDuration(firstTok) != null;
+    const prefix = c.offset > 0 ? `${formatDuration(c.offset)} ` : needZeroPrefix ? '0s ' : '';
+    return `> ${prefix}${cleanCue}`;
+  });
   return [head, ...cueLines].join('\n');
 }
 
@@ -535,4 +542,220 @@ export function estimateWorkout(workout, ftp, scale = 1) {
     np, if: IF,
     tss: IF != null ? ((power.length * np * IF) / (ftp * 3600)) * 100 : null,
   };
+}
+
+// ---------- 可视化积木课表构建器（积木 ↔ 步骤 / 文本 DSL 双向转换） ----------
+const clampBlockDur = (sec) => Math.max(5, Math.min(14400, Math.round(Number(sec) || 60)));
+const clampBlockPct = (v, unit = 'pct') => {
+  const hi = unit === 'w' ? 2000 : 300;
+  return Math.max(10, Math.min(hi, Math.round((Number(v) || 60) * 10) / 10));
+};
+const parseCadValue = (raw) => {
+  if (Array.isArray(raw) && raw.length >= 2) {
+    const a = Math.round(Number(raw[0])), b = Math.round(Number(raw[1]));
+    return Number.isFinite(a) && Number.isFinite(b) && a > 0 && b > 0 ? [Math.min(a, b), Math.max(a, b)] : null;
+  }
+  const s = String(raw ?? '').trim();
+  if (!s) return null;
+  const m = /^(\d+)(?:\s*[-–]\s*(\d+))?$/.exec(s);
+  if (!m) return null;
+  const a = Number(m[1]), b = Number(m[2] ?? m[1]);
+  return a > 0 && b > 0 && a <= 220 && b <= 220 ? [Math.min(a, b), Math.max(a, b)] : null;
+};
+const sameStepSignature = (x, y) => (
+  x && y
+  && x.dur === y.dur
+  && x.kind === y.kind
+  && x.unit === y.unit
+  && x.a === y.a
+  && x.b === y.b
+  && x.label === y.label
+  && x.intensity === y.intensity
+  && JSON.stringify(x.cad || null) === JSON.stringify(y.cad || null)
+  && JSON.stringify(x.cues || null) === JSON.stringify(y.cues || null)
+);
+
+/**
+ * 判断课表步骤能否在可视化积木编辑器中完全无损往返表达。
+ * 包含 range 目标、绝对瓦数 unit='w'、多条或非零 offset 的 cues、恢复段 cues、
+ * 3 步及以上重复组、超出积木范围（>300% 或 <5s）时返回 false，编辑时默认进入文本语法模式。
+ */
+export function isLosslessInBlocks(steps) {
+  const arr = Array.isArray(steps) ? steps : [];
+  if (!arr.length) return false;
+  // 检测 3 步或 4 步重复组（如 2x 节奏+甜区+恢复）
+  for (let i = 0; i < arr.length; i++) {
+    for (const L of [3, 4]) {
+      if (i + 2 * L <= arr.length && arr.slice(i, i + L).every((s, j) => sameStepSignature(s, arr[i + L + j]))) {
+        return false;
+      }
+    }
+  }
+  for (const s of arr) {
+    if (!s || typeof s !== 'object') return false;
+    if (s.kind === 'range') return false;
+    if (s.unit === 'w') return false;
+    if (!(s.dur >= 5 && s.dur <= 14400)) return false;
+    if (s.kind !== 'free') {
+      const lo = Math.min(Number(s.a), Number(s.b));
+      const hi = Math.max(Number(s.a), Number(s.b));
+      if (!(lo >= 10 && hi <= 300)) return false;
+    }
+    if (Array.isArray(s.cues) && s.cues.length) {
+      if (s.cues.length > 1) return false;
+      if ((Number(s.cues[0]?.offset) || 0) > 0) return false;
+    }
+  }
+  // 检验积木折叠→展开严格无损（拦截恢复段 cues 等折叠差异）
+  const roundTrip = blocksToSteps(stepsToBlocks(arr));
+  if (roundTrip.length !== arr.length) return false;
+  for (let i = 0; i < arr.length; i++) {
+    const a = arr[i], b = roundTrip[i];
+    if (
+      a.dur !== b.dur
+      || a.kind !== b.kind
+      || a.unit !== b.unit
+      || a.a !== b.a
+      || a.b !== b.b
+      || a.intensity !== b.intensity
+      || JSON.stringify(a.cad || null) !== JSON.stringify(b.cad || null)
+      || JSON.stringify((a.cues || []).map((c) => [c.offset || 0, c.text])) !== JSON.stringify((b.cues || []).map((c) => [c.offset || 0, c.text]))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** 将标准课表步骤数组折叠为可视化积木列表（识别连续重复的 2 步间歇组） */
+export function stepsToBlocks(steps) {
+  const arr = Array.isArray(steps) ? steps : [];
+  const blocks = [];
+  let i = 0;
+  while (i < arr.length) {
+    // 识别 2 步间歇重复（如 4x: 高强度 + 恢复），均非 ramp / free 且单位一致
+    if (i + 3 < arr.length) {
+      const s0 = arr[i], s1 = arr[i + 1];
+      if (
+        (s0.kind === 'fixed' || s0.kind === 'range')
+        && (s1.kind === 'fixed' || s1.kind === 'range')
+        && s0.unit === s1.unit
+        && !sameStepSignature(s0, s1)
+      ) {
+        let reps = 1;
+        while (i + (reps + 1) * 2 <= arr.length && sameStepSignature(arr[i + reps * 2], s0) && sameStepSignature(arr[i + reps * 2 + 1], s1)) {
+          reps++;
+        }
+        if (reps >= 2) {
+          blocks.push({
+            type: 'intervals',
+            reps,
+            unit: s0.unit || 'pct',
+            onDur: s0.dur,
+            onPct: s0.kind === 'range' ? Math.round(((s0.a + s0.b) / 2) * 10) / 10 : s0.a,
+            onLabel: s0.label || '间歇',
+            onCad: s0.cad ? (s0.cad[0] === s0.cad[1] ? String(s0.cad[0]) : `${s0.cad[0]}-${s0.cad[1]}`) : '',
+            offDur: s1.dur,
+            offPct: s1.kind === 'range' ? Math.round(((s1.a + s1.b) / 2) * 10) / 10 : s1.a,
+            offLabel: s1.label || '恢复',
+            offCad: s1.cad ? (s1.cad[0] === s1.cad[1] ? String(s1.cad[0]) : `${s1.cad[0]}-${s1.cad[1]}`) : '',
+            cue: s0.cues?.[0]?.text || '',
+          });
+          i += reps * 2;
+          continue;
+        }
+      }
+    }
+    const s = arr[i++];
+    const cadStr = s.cad ? (s.cad[0] === s.cad[1] ? String(s.cad[0]) : `${s.cad[0]}-${s.cad[1]}`) : '';
+    const cueStr = s.cues?.[0]?.text || '';
+    if (s.kind === 'free') {
+      blocks.push({ type: 'free', dur: s.dur, label: s.label || '自由骑', intensity: s.intensity || 'active', cad: cadStr, cue: cueStr });
+    } else if (s.kind === 'ramp') {
+      blocks.push({ type: 'ramp', dur: s.dur, unit: s.unit || 'pct', a: s.a, b: s.b, label: s.label || '斜坡', intensity: s.intensity || 'warmup', cad: cadStr, cue: cueStr });
+    } else {
+      const pct = s.kind === 'range' ? Math.round(((s.a + s.b) / 2) * 10) / 10 : s.a;
+      blocks.push({ type: 'steady', dur: s.dur, unit: s.unit || 'pct', pct, label: s.label || '稳态', intensity: s.intensity || 'active', cad: cadStr, cue: cueStr });
+    }
+  }
+  return blocks;
+}
+
+/** 将可视化积木列表展开为标准课表步骤数组 */
+export function blocksToSteps(blocks) {
+  const steps = [];
+  for (const blk of blocks || []) {
+    if (!blk || typeof blk !== 'object') continue;
+    const cue = String(blk.cue || '').trim();
+    const makeCues = (txt) => (txt ? [{ offset: 0, text: txt, duration: 8 }] : undefined);
+    if (blk.type === 'free') {
+      steps.push({
+        dur: clampBlockDur(blk.dur),
+        label: String(blk.label || '').trim() || '自由骑',
+        intensity: blk.intensity || 'active',
+        kind: 'free',
+        unit: null,
+        a: null,
+        b: null,
+        cad: parseCadValue(blk.cad),
+        ...(cue ? { cues: makeCues(cue) } : {}),
+      });
+    } else if (blk.type === 'ramp') {
+      const unit = blk.unit === 'w' ? 'w' : 'pct';
+      const a = clampBlockPct(blk.a, unit);
+      const b = clampBlockPct(blk.b, unit);
+      const intensity = blk.intensity || (b >= a ? 'warmup' : 'cooldown');
+      steps.push({
+        dur: clampBlockDur(blk.dur),
+        label: String(blk.label || '').trim() || (b >= a ? '热身' : '放松'),
+        intensity,
+        kind: 'ramp',
+        unit,
+        a,
+        b,
+        cad: parseCadValue(blk.cad),
+        ...(cue ? { cues: makeCues(cue) } : {}),
+      });
+    } else if (blk.type === 'intervals') {
+      const unit = blk.unit === 'w' ? 'w' : 'pct';
+      const reps = Math.max(1, Math.min(50, Math.round(Number(blk.reps) || 1)));
+      const onDur = clampBlockDur(blk.onDur);
+      const offDur = clampBlockDur(blk.offDur);
+      const onPct = clampBlockPct(blk.onPct, unit);
+      const offPct = clampBlockPct(blk.offPct, unit);
+      const onLabel = String(blk.onLabel || '').trim() || '间歇';
+      const offLabel = String(blk.offLabel || '').trim() || '恢复';
+      const onCad = parseCadValue(blk.onCad);
+      const offCad = parseCadValue(blk.offCad);
+      for (let k = 0; k < reps; k++) {
+        steps.push({
+          dur: onDur, label: onLabel, intensity: 'active', kind: 'fixed', unit, a: onPct, b: onPct, cad: onCad,
+          ...(cue ? { cues: makeCues(cue) } : {}),
+        });
+        steps.push({
+          dur: offDur, label: offLabel, intensity: 'rest', kind: 'fixed', unit, a: offPct, b: offPct, cad: offCad,
+        });
+      }
+    } else {
+      const unit = blk.unit === 'w' ? 'w' : 'pct';
+      const pct = clampBlockPct(blk.pct ?? blk.a, unit);
+      steps.push({
+        dur: clampBlockDur(blk.dur),
+        label: String(blk.label || '').trim() || '稳态',
+        intensity: blk.intensity || (unit === 'pct' && pct < 65 ? 'rest' : 'active'),
+        kind: 'fixed',
+        unit,
+        a: pct,
+        b: pct,
+        cad: parseCadValue(blk.cad),
+        ...(cue ? { cues: makeCues(cue) } : {}),
+      });
+    }
+  }
+  return steps;
+}
+
+/** 将可视化积木直接序列化为标准文本 DSL */
+export function blocksToText(blocks) {
+  return workoutToText(blocksToSteps(blocks));
 }
