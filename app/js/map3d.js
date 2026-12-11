@@ -1,10 +1,27 @@
 // 3D 地图视图：MapLibre GL + AWS Terrarium 地形（与 VeloTrace 同一套免 Key 底图），
-// 按坡度着色的路线、已骑轨迹、骑手标记，以及逐帧平滑的跟随镜头。
+// 支持 velotile:// 离线瓦片缓存协议、按坡度着色的路线、已骑轨迹、带方向指示的骑手标记，
+// 以及逐帧平滑的第一人称 / 跟随 / 俯视 / 自由镜头。
 import * as maplibregl from '../vendor/maplibre/maplibre-gl.mjs';
+import { defaultTileCache, fromVeloTileUrl, toVeloTileUrl, TERRARIUM_URL_TEMPLATE } from './tile-cache.js';
 
 maplibregl.setWorkerUrl(new URL('../vendor/maplibre/maplibre-gl-worker.mjs', import.meta.url).href);
 
-const TERRARIUM = ['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'];
+let protocolRegistered = false;
+function ensureVeloTileProtocol() {
+  if (protocolRegistered || typeof maplibregl.addProtocol !== 'function') return;
+  protocolRegistered = true;
+  maplibregl.addProtocol('velotile', async (params, abortController) => {
+    const realUrl = fromVeloTileUrl(params.url);
+    if (!realUrl) throw new Error(`拒绝访问非白名单瓦片源：${params.url}`);
+    const res = await defaultTileCache.fetchAndCacheTile(realUrl, {
+      signal: abortController?.signal || null,
+    });
+    return { data: res.bytes };
+  });
+}
+ensureVeloTileProtocol();
+
+const TERRARIUM = [TERRARIUM_URL_TEMPLATE];
 export const BASEMAPS = {
   satellite: { label: '卫星', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'], attribution: '© Esri, Maxar, Earthstar Geographics', maxzoom: 18, bg: '#161b22' },
   topo: { label: '地形', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}'], attribution: '© Esri, HERE, Garmin, OpenStreetMap contributors', maxzoom: 18, bg: '#ebe8e0' },
@@ -30,9 +47,9 @@ function buildStyle(basemapId, terrain, exaggeration) {
   return {
     version: 8,
     sources: {
-      basemap: { type: 'raster', tiles: b.tiles, tileSize: 256, maxzoom: b.maxzoom, attribution: b.attribution },
-      dem: { type: 'raster-dem', tiles: TERRARIUM, tileSize: 256, maxzoom: 15, encoding: 'terrarium' },
-      hillshade: { type: 'raster-dem', tiles: TERRARIUM, tileSize: 256, maxzoom: 15, encoding: 'terrarium' },
+      basemap: { type: 'raster', tiles: b.tiles.map(toVeloTileUrl), tileSize: 256, maxzoom: b.maxzoom, attribution: b.attribution },
+      dem: { type: 'raster-dem', tiles: TERRARIUM.map(toVeloTileUrl), tileSize: 256, maxzoom: 14, encoding: 'terrarium' },
+      hillshade: { type: 'raster-dem', tiles: TERRARIUM.map(toVeloTileUrl), tileSize: 256, maxzoom: 14, encoding: 'terrarium' },
     },
     layers: [
       { id: 'bg', type: 'background', paint: { 'background-color': b.bg } },
@@ -55,7 +72,8 @@ function bearing(lon1, lat1, lon2, lat2) {
 const angleDelta = (from, to) => ((to - from + 540) % 360) - 180;
 
 export const CAMERA_MODES = {
-  chase: { label: '跟随', pitch: 62, zoom: 16.3 },
+  'first-person': { label: '第一人称', pitch: 74, zoom: 17.6, lookAheadM: 180, centerLeadM: 28, bearingTau: 0.55 },
+  chase: { label: '跟随', pitch: 62, zoom: 16.3, lookAheadM: 120, centerLeadM: 0, bearingTau: 0.9 },
   overhead: { label: '俯视', pitch: 0, zoom: 15.2 },
   free: { label: '自由' },
 };
@@ -120,8 +138,10 @@ export class RideMap extends EventTarget {
 
     const el = document.createElement('div');
     el.className = 'rider-marker';
-    el.innerHTML = '<span class="pulse"></span><span class="dot"></span>';
+    el.innerHTML = '<span class="pulse"></span><span class="heading-arrow" aria-hidden="true"></span><span class="dot"></span>';
+    this.markerEl = el;
     this.marker = new maplibregl.Marker({ element: el, pitchAlignment: 'map', rotationAlignment: 'map' });
+    this.riderBearing = 0;
     const gel = document.createElement('div');
     gel.className = 'ghost-marker';
     gel.title = '幽灵骑手：个人最好';
@@ -238,6 +258,11 @@ export class RideMap extends EventTarget {
     const rd = p.routeDist;
     const dir = p.dir;
     this.marker.setLngLat([p.lon, p.lat]);
+    const headPt = r.at(rd + 25 * dir);
+    if (Math.hypot(headPt.lon - p.lon, headPt.lat - p.lat) > 1e-6) {
+      this.riderBearing = bearing(p.lon, p.lat, headPt.lon, headPt.lat);
+      if (typeof this.marker.setRotation === 'function') this.marker.setRotation(this.riderBearing);
+    }
 
     const frac = Math.min(1, dist / r.length);
     if (Math.abs(frac - this.progressPainted) > 0.0004 && this.map.getLayer('route-done')) {
@@ -248,19 +273,23 @@ export class RideMap extends EventTarget {
     }
 
     if (this.mode === 'free' || this.userZooming) return;
-    const cfg = CAMERA_MODES[this.mode];
+    const cfg = CAMERA_MODES[this.mode] || CAMERA_MODES.chase;
     const zoomTarget = this.zoomPref[this.mode] ?? cfg.zoom;
-    // 镜头中心：前后 30 m 平均，抹掉急弯的抖动；朝向：看向前方 120 m（折返时朝反方向；俯视模式朝北）
-    const a = r.at(rd - 30 * dir), b = r.at(rd + 30 * dir), ahead = r.at(rd + 120 * dir);
-    const target = [(a.lon + b.lon + p.lon) / 3, (a.lat + b.lat + p.lat) / 3];
-    const k = 1 - Math.exp(-dt / 0.35);
+    const lookAheadM = cfg.lookAheadM || 120;
+    const centerLeadM = cfg.centerLeadM || 0;
+    // 镜头中心：第一人称沿路线略微前瞻；跟随模式前后 30 m 平均抹掉急弯抖动
+    const cBase = centerLeadM > 0 ? r.at(rd + centerLeadM * dir) : p;
+    const a = r.at(rd + (centerLeadM - 30) * dir), b = r.at(rd + (centerLeadM + 30) * dir);
+    const ahead = r.at(rd + lookAheadM * dir);
+    const target = [(a.lon + b.lon + cBase.lon) / 3, (a.lat + b.lat + cBase.lat) / 3];
+    const k = 1 - Math.exp(-dt / (this.mode === 'first-person' ? 0.25 : 0.35));
     if (!this.camCenter) this.camCenter = target;
     else this.camCenter = [this.camCenter[0] + (target[0] - this.camCenter[0]) * k, this.camCenter[1] + (target[1] - this.camCenter[1]) * k];
     let brg = 0;
-    if (this.mode === 'chase') {
+    if (this.mode === 'chase' || this.mode === 'first-person') {
       const moved = Math.hypot(ahead.lon - p.lon, ahead.lat - p.lat) > 1e-5;
-      const want = moved ? bearing(p.lon, p.lat, ahead.lon, ahead.lat) : (this.camBearing ?? 0);
-      const kb = 1 - Math.exp(-dt / 0.9);
+      const want = moved ? bearing(p.lon, p.lat, ahead.lon, ahead.lat) : (this.camBearing ?? this.riderBearing ?? 0);
+      const kb = 1 - Math.exp(-dt / (cfg.bearingTau || 0.9));
       this.camBearing = this.camBearing == null ? want : (this.camBearing + angleDelta(this.camBearing, want) * kb + 360) % 360;
       brg = this.camBearing;
     }

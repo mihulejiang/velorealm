@@ -1,10 +1,11 @@
-// 训练面板：计划（周视图）、课表库（新建 / 编辑 / 导入）、运动员（FTP 历史、心率、W′）。
+// 训练面板：计划（周视图、多周模板、拖拽改期、复制整周）、课表库（新建 / 积木与文本双模式编辑 / 导入）、运动员（FTP 历史、心率、W′、VeloTrace 体能同步）。
 // 数据与骑行逻辑由 main.js 通过 ctx 传入；本模块只负责界面。
 import {
   parseWorkoutText, makeWorkout, importWorkoutFile, estimateWorkout, findWorkout, workoutToText,
   exportWorkoutZwo, exportWorkoutErg, exportWorkoutMrc,
+  stepsToBlocks, blocksToText, isLosslessInBlocks,
 } from './workout.js';
-import { planWeek, weekStart, addDays, newPlanId, rideDate } from './plan.js';
+import { planWeek, weekStart, addDays, newPlanId, rideDate, PLAN_TEMPLATES, applyPlanTemplate, copyWeekPlans } from './plan.js';
 import { isoDate, ftpOn, setFtpOn, hrBasis, hrZoneBpm, HR_ZONES } from './athlete.js';
 import { POWER_ZONES } from './ride.js';
 import { aggregateRides } from './analysis.js';
@@ -25,6 +26,7 @@ export function initTraining(ctx) {
   const { $, settings, state, store, escapeHtml: esc, fmtTime } = ctx;
   const panel = $('trainPanel'), body = $('trainBody');
   let tab = 'plan', monday = weekStart(isoDate()), editing = null;
+  let draggingPlanId = null;
 
   const ftpFor = (date) => ftpOn(settings.ftpHistory, date, settings.ftp);
   const estimate = (w, date = isoDate()) => estimateWorkout(w, ftpFor(date));
@@ -96,7 +98,7 @@ export function initTraining(ctx) {
           : ride
             ? `<span data-icon="check" data-size="12"></span>${makeup ? '已补练' : linked ? '已关联' : '已完成'}`
             : status === 'missed' ? '未完成' : d.date === today ? '今天' : '';
-        return `<div class="p-item ${status}" data-plan="${esc(plan.id)}" data-wid="${esc(plan.workoutId)}" ${ride ? `data-ride="${encodeURIComponent(ride.id)}"` : ''}>
+        return `<div class="p-item ${status}" draggable="${ride ? 'false' : 'true'}" data-plan="${esc(plan.id)}" data-date="${esc(plan.date)}" data-wid="${esc(plan.workoutId)}" ${ride ? `data-ride="${encodeURIComponent(ride.id)}"` : ''} title="${ride ? '已完成或已关联骑行的计划不可拖动' : '拖动可改期到本周其他日期'}">
           <div class="p-top"><span class="p-name" title="${esc(workout?.note || '')}">${workout ? esc(workout.name) : '（课表已删除）'}</span><span class="p-status">${statusTxt}</span></div>
           ${workout ? `<div class="wk-strip mini">${ctx.stripHtml(workout.steps, d.ftp)}</div>` : ''}
           <div class="p-meta">${est ? `${fmtTime(est.total)} · TSS ${r0(est.tss)}` : ''}${load ? ` · 实际 ${r0(load.tss)}` : ''}</div>
@@ -113,7 +115,7 @@ export function initTraining(ctx) {
       }).join('');
       const extra = d.extra.map(({ ride, load }) => `<button class="p-ride" data-ride="${encodeURIComponent(ride.id)}" title="计划外的骑行，点击查看">
           <span data-icon="activity" data-size="12"></span><span>${esc(ride.routeName)}</span><em>${fmtTime(ride.elapsed)} · TSS ${r0(load.tss)}</em></button>`).join('');
-      return `<div class="day ${d.date === today ? 'today' : ''} ${d.date < today ? 'past' : ''}">
+      return `<div class="day ${d.date === today ? 'today' : ''} ${d.date < today ? 'past' : ''}" data-day-date="${esc(d.date)}">
         <div class="day-head"><span class="eyebrow">${WEEKDAY[i]}</span><b>${md(d.date)}</b></div>
         ${items}${extra}
         <select class="p-add select-input" data-date="${esc(d.date)}" title="在这天安排课表" aria-label="在 ${esc(d.date)} 安排课表"><option value="">＋ 安排课表</option>${opts}</select>
@@ -126,13 +128,146 @@ export function initTraining(ctx) {
           <button class="icon-btn" data-p="next" title="下一周"><span data-icon="chevron-right"></span></button>
           <b>${md(monday)} – ${md(addDays(monday, 6))}</b>
         </div>
+        <div class="plan-tools">
+          <button class="btn sm" data-p="template" title="一键生成 3–4 周结构化训练计划"><span data-icon="sparkles" data-size="14"></span>套用计划模板</button>
+          <button class="btn sm" data-p="copy-next" title="把本周所有计划复制到下周对应星期"><span data-icon="copy" data-size="14"></span>复制本周到下周</button>
+        </div>
         <div class="week-tot">
           <span><span class="eyebrow">计划</span><b>${fmtTime(t.plannedSec)}</b><em>TSS ${r0(t.plannedTss)} · ${t.plannedN} 次</em></span>
           <span><span class="eyebrow">已完成</span><b>${fmtTime(t.doneSec)}</b><em>TSS ${r0(t.doneTss)} · ${t.doneN} 次</em></span>
         </div>
       </div>
       <div class="week-grid">${wk.days.map(day).join('')}</div>
-      <p class="hint">TSS 按当天生效的 FTP 估算；“已完成”只统计 VeloRealm 里的骑行。完整的体能曲线（CTL / ATL / TSB）请在 VeloTrace 查看。</p>`;
+      <p class="hint">可拖动计划卡片跨日改期；TSS 按当天生效的 FTP 估算。完整的长期体能曲线（CTL / ATL / TSB）请在 VeloTrace 查看。</p>`;
+  }
+
+  // 周计划条目 HTML5 拖拽改期（已完成或已关联骑行的条目禁止拖动）
+  body.addEventListener('dragstart', (e) => {
+    const item = e.target.closest('.p-item[data-plan]');
+    if (!item || item.dataset.ride) { e.preventDefault(); return; }
+    draggingPlanId = item.dataset.plan;
+    item.classList.add('dragging');
+    try {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', draggingPlanId);
+    } catch { /* ignore */ }
+  });
+  body.addEventListener('dragend', () => {
+    draggingPlanId = null;
+    body.querySelectorAll('.p-item.dragging').forEach((el) => el.classList.remove('dragging'));
+    body.querySelectorAll('.day.drop-target').forEach((el) => el.classList.remove('drop-target'));
+  });
+  body.addEventListener('dragover', (e) => {
+    if (!draggingPlanId) return;
+    const dayEl = e.target.closest('.day[data-day-date]');
+    if (!dayEl) return;
+    e.preventDefault();
+    try { e.dataTransfer.dropEffect = 'move'; } catch { /* ignore */ }
+    body.querySelectorAll('.day.drop-target').forEach((el) => { if (el !== dayEl) el.classList.remove('drop-target'); });
+    dayEl.classList.add('drop-target');
+  });
+  body.addEventListener('dragleave', (e) => {
+    const dayEl = e.target.closest('.day[data-day-date]');
+    if (dayEl && !dayEl.contains(e.relatedTarget)) dayEl.classList.remove('drop-target');
+  });
+  body.addEventListener('drop', async (e) => {
+    const dayEl = e.target.closest('.day[data-day-date]');
+    const planId = draggingPlanId || e.dataTransfer?.getData?.('text/plain');
+    draggingPlanId = null;
+    body.querySelectorAll('.day.drop-target').forEach((el) => el.classList.remove('drop-target'));
+    if (!dayEl || !planId) return;
+    e.preventDefault();
+    const targetDate = dayEl.dataset.dayDate;
+    const [plans, rides] = await Promise.all([store.listPlans(), store.listHistory()]);
+    const plan = plans.find((p) => p.id === planId);
+    if (!plan || plan.date === targetDate) return;
+    const wk = planWeek({ monday: weekStart(plan.date), plans, rides, library: state.library, ftpHistory: settings.ftpHistory, ftp: settings.ftp });
+    const matchedItem = wk.days.flatMap((d) => d.items).find((x) => x.plan.id === plan.id);
+    if (plan.linkedRideId || matchedItem?.ride) {
+      ctx.toast('已完成或已关联骑行的计划不可拖拽改期', 'warn', 3500);
+      return;
+    }
+    await store.putPlan({ ...plan, date: targetDate });
+    ctx.toast(`已改期到 ${targetDate}`);
+    ctx.log('info', `计划改期：${plan.date} → ${targetDate}`);
+    await render();
+    ctx.onPlansChanged();
+  });
+
+  async function openPlanTemplateDialog() {
+    const options = PLAN_TEMPLATES.map((t) => `<option value="${esc(t.id)}">${esc(t.name)}（${t.weeks} 周 · ${t.sessions.length} 练）</option>`).join('');
+    const descHtml = (id) => {
+      const t = PLAN_TEMPLATES.find((x) => x.id === id) || PLAN_TEMPLATES[0];
+      return `${esc(t.summary)} · 起始周自动对齐到所选日期所在周一。`;
+    };
+    const res = await ctx.formDialog({
+      title: '套用多周训练计划模板',
+      iconName: 'sparkles',
+      okText: '一键生成计划',
+      bodyHtml: `
+        <label class="f-row"><span>选择训练模板</span><select id="fmTplId" class="select-input">${options}</select></label>
+        <p class="hint" id="fmTplDesc" style="margin:0">${descHtml(PLAN_TEMPLATES[0].id)}</p>
+        <label class="f-row"><span>起始日期（自动对齐至该周周一）</span><input id="fmTplStart" type="date" class="text-input" value="${esc(monday)}"></label>`,
+      onOpen: (dlg) => {
+        const sel = dlg.querySelector('#fmTplId');
+        const desc = dlg.querySelector('#fmTplDesc');
+        sel?.addEventListener('change', () => { if (desc) desc.innerHTML = descHtml(sel.value); });
+      },
+      onSubmit: (dlg) => {
+        const tplId = dlg.querySelector('#fmTplId')?.value;
+        const start = dlg.querySelector('#fmTplStart')?.value;
+        if (!tplId || !start) { ctx.toast('请选择模板和起始日期', 'warn'); return false; }
+        return { tplId, start };
+      },
+    });
+    if (!res) return;
+    const generated = applyPlanTemplate(res.tplId, res.start);
+    const tpl = PLAN_TEMPLATES.find((t) => t.id === res.tplId);
+    const dates = generated.map((g) => g.date).sort();
+    const existingPlans = await store.listPlans();
+    const overlapCount = existingPlans.filter((p) => p.date >= dates[0] && p.date <= dates[dates.length - 1]).length;
+    if (overlapCount > 0) {
+      const ok = await ctx.confirmDialog({
+        title: '目标周期已有训练计划',
+        body: `${dates[0]} 至 ${dates[dates.length - 1]} 已有 ${overlapCount} 条计划，套用「${tpl?.name || '模板'}」将追加 ${generated.length} 条新计划（不会删除已有条目）。确定继续？`,
+        okText: '继续套用',
+        iconName: 'sparkles',
+      });
+      if (!ok) return;
+    }
+    for (const p of generated) await store.putPlan(p);
+    monday = weekStart(res.start);
+    ctx.toast(`已生成「${tpl?.name || '训练计划'}」（${generated.length} 次训练，起始周 ${monday}）`, 'ok', 4500);
+    ctx.log('info', `套用多周模板 ${tpl?.name}：起始 ${monday}，生成 ${generated.length} 条计划`);
+    await render();
+    ctx.onPlansChanged();
+  }
+
+  async function handleCopyWeekToNext() {
+    const plans = await store.listPlans();
+    const nextMon = addDays(monday, 7);
+    const copied = copyWeekPlans(plans, monday, nextMon);
+    if (!copied.length) {
+      ctx.toast('本周暂无计划可复制', 'warn');
+      return;
+    }
+    const nextWeekDates = new Set(Array.from({ length: 7 }, (_, i) => addDays(nextMon, i)));
+    const existingNext = plans.filter((p) => nextWeekDates.has(p.date)).length;
+    if (existingNext > 0) {
+      const ok = await ctx.confirmDialog({
+        title: '复制本周计划到下周？',
+        body: `下周（${md(nextMon)} 起）已有 ${existingNext} 条计划，本次将追加复制 ${copied.length} 条计划（不会删除下周原有条目）。确定继续？`,
+        okText: '追加复制',
+        iconName: 'copy',
+      });
+      if (!ok) return;
+    }
+    for (const p of copied) await store.putPlan(p);
+    monday = nextMon;
+    ctx.toast(`已复制 ${copied.length} 条计划到下周（${md(nextMon)} 起）`);
+    ctx.log('info', `复制整周计划：${addDays(nextMon, -7)} → ${nextMon}（${copied.length} 条）`);
+    await render();
+    ctx.onPlansChanged();
   }
 
   body.addEventListener('change', async (e) => {
@@ -176,6 +311,8 @@ export function initTraining(ctx) {
     if (!btn) return;
     // 计划
     if (btn.dataset.p) {
+      if (btn.dataset.p === 'template') { await openPlanTemplateDialog(); return; }
+      if (btn.dataset.p === 'copy-next') { await handleCopyWeekToNext(); return; }
       monday = btn.dataset.p === 'today' ? weekStart(isoDate()) : addDays(monday, btn.dataset.p === 'prev' ? -7 : 7);
       render();
       return;
@@ -263,7 +400,12 @@ export function initTraining(ctx) {
     // 课表库
     const row = btn.closest('[data-id]');
     const l = btn.dataset.l;
-    if (l === 'new') { editing = { id: null, name: '', note: '', text: NEW_TEMPLATE }; render(); return; }
+    if (l === 'new') {
+      const parsed = parseWorkoutText(NEW_TEMPLATE);
+      editing = { id: null, name: '', note: '', text: NEW_TEMPLATE, mode: 'blocks', blocks: stepsToBlocks(parsed.steps), blocksDirty: false };
+      render();
+      return;
+    }
     if (l === 'import') { $('wkFile').click(); return; }
     if (l === 'ride' && row) { await useWorkout(row.dataset.id); return; }
     if (l === 'plan' && row) {
@@ -280,7 +422,11 @@ export function initTraining(ctx) {
     }
     if (l === 'edit' && row) {
       const w = findWorkout(row.dataset.id, state.library);
-      editing = w.builtin ? { id: null, name: `${w.name}（副本）`, note: w.note, text: w.text } : { id: w.id, name: w.name, note: w.note, text: w.text };
+      const txt = w.text || workoutToText(w.steps);
+      const lossless = isLosslessInBlocks(w.steps);
+      editing = w.builtin
+        ? { id: null, name: `${w.name}（副本）`, note: w.note, text: txt, mode: lossless ? 'blocks' : 'text', blocks: stepsToBlocks(w.steps), blocksDirty: false }
+        : { id: w.id, name: w.name, note: w.note, text: txt, mode: lossless ? 'blocks' : 'text', blocks: stepsToBlocks(w.steps), blocksDirty: false };
       render();
       return;
     }
@@ -295,10 +441,10 @@ export function initTraining(ctx) {
       return;
     }
     if (l === 'ed-exp-zwo' || l === 'ed-exp-erg' || l === 'ed-exp-mrc') {
-      const { steps, errors } = parseWorkoutText($('edText')?.value || '');
+      const { steps, errors } = parseWorkoutText(editing?.text || '');
       if (errors.length || !steps.length) { ctx.toast('请先修正课表语法错误再导出', 'warn'); return; }
-      const name = ($('edName')?.value || '').trim() || 'VeloRealm课表';
-      const note = ($('edNote')?.value || '').trim();
+      const name = ($('edName')?.value || editing?.name || '').trim() || 'VeloRealm课表';
+      const note = ($('edNote')?.value || editing?.note || '').trim();
       downloadWorkoutFormat({ name, note, steps }, l.slice(7));
       return;
     }
@@ -318,9 +464,66 @@ export function initTraining(ctx) {
       render();
       return;
     }
+    // 积木编辑器操作
+    if (btn.dataset.edMode && editing) {
+      const nextMode = btn.dataset.edMode;
+      if (nextMode === editing.mode) return;
+      if (nextMode === 'blocks') {
+        const { steps, errors } = parseWorkoutText(editing.text);
+        if (errors.length) {
+          ctx.toast(`请先修正第 ${errors[0].line} 行语法错误再切换到积木编辑`, 'warn', 4000);
+          return;
+        }
+        if (!isLosslessInBlocks(steps)) {
+          const ok = await ctx.confirmDialog({
+            title: '切换到积木编辑？',
+            body: '当前课表包含范围目标（如 80-90% / Z2）、绝对瓦数、多条/定时指导语或 3 步以上重复组等高级特性；在积木模式修改后会按积木格式标准化简化。确定切换？',
+            okText: '切换积木模式',
+            iconName: 'layout-grid',
+          });
+          if (!ok) return;
+        }
+        editing.blocks = stepsToBlocks(steps);
+        editing.blocksDirty = false;
+      } else if (editing.blocksDirty) {
+        editing.text = blocksToText(editing.blocks);
+      }
+      editing.mode = nextMode;
+      render();
+      return;
+    }
+    if (btn.dataset.blkAdd && editing) {
+      const kind = btn.dataset.blkAdd;
+      if (kind === 'steady') editing.blocks.push({ type: 'steady', dur: 600, unit: 'pct', pct: 85, label: '稳态', intensity: 'active', cad: '', cue: '' });
+      else if (kind === 'ramp') editing.blocks.push({ type: 'ramp', dur: 600, unit: 'pct', a: 50, b: 75, label: '斜坡热身', intensity: 'warmup', cad: '', cue: '' });
+      else if (kind === 'intervals') editing.blocks.push({ type: 'intervals', reps: 4, unit: 'pct', onDur: 180, onPct: 110, onLabel: '高强度', onCad: '95', offDur: 180, offPct: 55, offLabel: '恢复', offCad: '', cue: '' });
+      else if (kind === 'free') editing.blocks.push({ type: 'free', dur: 600, label: '自由骑', intensity: 'active', cad: '', cue: '' });
+      editing.blocksDirty = true;
+      editing.text = blocksToText(editing.blocks);
+      render();
+      return;
+    }
+    if (btn.dataset.blkAct && editing) {
+      const idx = Number(btn.closest('[data-blk-idx]')?.dataset.blkIdx);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= editing.blocks.length) return;
+      const act = btn.dataset.blkAct;
+      if (act === 'del') {
+        if (editing.blocks.length <= 1) { ctx.toast('至少保留一个步骤', 'warn'); return; }
+        editing.blocks.splice(idx, 1);
+      } else if (act === 'up' && idx > 0) {
+        [editing.blocks[idx - 1], editing.blocks[idx]] = [editing.blocks[idx], editing.blocks[idx - 1]];
+      } else if (act === 'down' && idx < editing.blocks.length - 1) {
+        [editing.blocks[idx], editing.blocks[idx + 1]] = [editing.blocks[idx + 1], editing.blocks[idx]];
+      }
+      editing.blocksDirty = true;
+      editing.text = blocksToText(editing.blocks);
+      render();
+      return;
+    }
     if (l === 'cancel') { editing = null; render(); return; }
     if (l === 'save') { await saveEditor(); return; }
     // 运动员
+    if (btn.dataset.a === 'vt-sync') { await ctx.syncFromVeloTrace?.(); return; }
     if (btn.dataset.a === 'ai') { ctx.copyAi(null); return; }
     if (btn.dataset.a === 'backup-export') { await ctx.exportDataBackup(); return; }
     if (btn.dataset.a === 'backup-import') { ctx.importDataBackup(); return; }
@@ -413,17 +616,89 @@ export function initTraining(ctx) {
     }
   };
 
+  function blockCardHtml(blk, idx, total) {
+    const typeLabels = { steady: '稳态', ramp: '斜坡', intervals: '间歇组', free: '自由骑' };
+    const head = `<div class="blk-head">
+      <span class="tag on">${typeLabels[blk.type] || '步骤'}</span>
+      <span class="blk-idx">#${idx + 1}</span>
+      <div class="blk-move">
+        <button type="button" class="mini" data-blk-act="up" ${idx === 0 ? 'disabled' : ''} title="上移" aria-label="上移"><span data-icon="arrow-up" data-size="12"></span></button>
+        <button type="button" class="mini" data-blk-act="down" ${idx === total - 1 ? 'disabled' : ''} title="下移" aria-label="下移"><span data-icon="arrow-down" data-size="12"></span></button>
+        <button type="button" class="mini danger" data-blk-act="del" title="删除步骤" aria-label="删除步骤"><span data-icon="trash" data-size="12"></span></button>
+      </div>
+    </div>`;
+    const splitDur = (sec) => [Math.floor((sec || 0) / 60), Math.round((sec || 0) % 60)];
+    const unit = blk.unit === 'w' ? 'w' : 'pct';
+    const uLbl = unit === 'w' ? 'W' : '%FTP';
+    const maxVal = unit === 'w' ? 2000 : 300;
+    const unitSel = `<label><span>单位</span><select class="select-input text-input sm" data-bf="unit"><option value="pct"${unit === 'pct' ? ' selected' : ''}>%FTP</option><option value="w"${unit === 'w' ? ' selected' : ''}>W</option></select></label>`;
+    if (blk.type === 'intervals') {
+      const [onM, onS] = splitDur(blk.onDur);
+      const [offM, offS] = splitDur(blk.offDur);
+      return `<div class="blk-card" data-blk-idx="${idx}">${head}
+        <div class="blk-grid">
+          <label><span>重复次数</span><input type="number" class="text-input sm" data-bf="reps" min="1" max="50" value="${esc(blk.reps)}"></label>
+          ${unitSel}
+          <label><span>发力时长(分:秒)</span><div class="dur-pair"><input type="number" class="text-input sm" data-bf="onMin" min="0" max="180" value="${onM}"><em>分</em><input type="number" class="text-input sm" data-bf="onSec" min="0" max="59" value="${onS}"><em>秒</em></div></label>
+          <label><span>发力强度(${uLbl})</span><input type="number" class="text-input sm" data-bf="onPct" min="10" max="${maxVal}" value="${esc(blk.onPct)}"></label>
+          <label><span>恢复时长(分:秒)</span><div class="dur-pair"><input type="number" class="text-input sm" data-bf="offMin" min="0" max="180" value="${offM}"><em>分</em><input type="number" class="text-input sm" data-bf="offSec" min="0" max="59" value="${offS}"><em>秒</em></div></label>
+          <label><span>恢复强度(${uLbl})</span><input type="number" class="text-input sm" data-bf="offPct" min="10" max="${maxVal}" value="${esc(blk.offPct)}"></label>
+          <label><span>发力踏频(rpm)</span><input type="text" class="text-input sm" data-bf="onCad" value="${esc(blk.onCad || '')}" placeholder="如 95 或 90-100"></label>
+          <label><span>发力名称</span><input type="text" class="text-input sm" data-bf="onLabel" maxlength="24" value="${esc(blk.onLabel || '')}"></label>
+          <label class="wide"><span>骑行指导语（可选）</span><input type="text" class="text-input sm" data-bf="cue" maxlength="60" value="${esc(blk.cue || '')}" placeholder="例如：保持核心稳定，高踏频输出"></label>
+        </div>
+      </div>`;
+    }
+    const [m, s] = splitDur(blk.dur);
+    const powerHtml = blk.type === 'free'
+      ? ''
+      : blk.type === 'ramp'
+        ? `${unitSel}
+           <label><span>起始(${uLbl})</span><input type="number" class="text-input sm" data-bf="a" min="10" max="${maxVal}" value="${esc(blk.a)}"></label>
+           <label><span>结束(${uLbl})</span><input type="number" class="text-input sm" data-bf="b" min="10" max="${maxVal}" value="${esc(blk.b)}"></label>`
+        : `${unitSel}
+           <label><span>目标(${uLbl})</span><input type="number" class="text-input sm" data-bf="pct" min="10" max="${maxVal}" value="${esc(blk.pct)}"></label>`;
+    return `<div class="blk-card" data-blk-idx="${idx}">${head}
+      <div class="blk-grid">
+        <label><span>时长(分:秒)</span><div class="dur-pair"><input type="number" class="text-input sm" data-bf="durMin" min="0" max="240" value="${m}"><em>分</em><input type="number" class="text-input sm" data-bf="durSec" min="0" max="59" value="${s}"><em>秒</em></div></label>
+        ${powerHtml}
+        <label><span>踏频(rpm)</span><input type="text" class="text-input sm" data-bf="cad" value="${esc(blk.cad || '')}" placeholder="可选，如 90"></label>
+        <label><span>步骤名称</span><input type="text" class="text-input sm" data-bf="label" maxlength="24" value="${esc(blk.label || '')}"></label>
+        <label class="wide"><span>骑行指导语（可选）</span><input type="text" class="text-input sm" data-bf="cue" maxlength="60" value="${esc(blk.cue || '')}" placeholder="例如：放松肩膀，平稳呼吸"></label>
+      </div>
+    </div>`;
+  }
+
   function renderEditor() {
+    if (!editing.mode) editing.mode = 'blocks';
+    if (!editing.blocks) editing.blocks = stepsToBlocks(parseWorkoutText(editing.text).steps);
+    const isBlocks = editing.mode === 'blocks';
     body.innerHTML = `<div class="editor">
-        <div class="ed-fields">
-          <label class="row"><span>名称</span><input id="edName" class="text-input" maxlength="40" value="${esc(editing.name)}"></label>
-          <label class="row"><span>说明</span><input id="edNote" class="text-input" maxlength="80" value="${esc(editing.note)}" placeholder="可选"></label>
+        <div class="ed-top-bar">
+          <div class="ed-fields">
+            <label class="row"><span>名称</span><input id="edName" class="text-input" maxlength="40" value="${esc(editing.name)}"></label>
+            <label class="row"><span>说明</span><input id="edNote" class="text-input" maxlength="80" value="${esc(editing.note)}" placeholder="可选"></label>
+          </div>
+          <div class="segmented ed-mode-switch" role="tablist" aria-label="编辑模式">
+            <button type="button" data-ed-mode="blocks" class="${isBlocks ? 'active' : ''}" role="tab" aria-selected="${isBlocks}"><span data-icon="layout-grid" data-size="13"></span>积木编辑</button>
+            <button type="button" data-ed-mode="text" class="${!isBlocks ? 'active' : ''}" role="tab" aria-selected="${!isBlocks}"><span data-icon="terminal" data-size="13"></span>文本语法</button>
+          </div>
         </div>
         <div class="ed-main">
-          <textarea id="edText" class="text-input" spellcheck="false">${esc(editing.text)}</textarea>
+          ${isBlocks
+            ? `<div class="blk-editor" id="blkEditor">
+                <div class="blk-toolbar">
+                  <button type="button" class="btn sm" data-blk-add="steady"><span data-icon="plus" data-size="13"></span>稳态</button>
+                  <button type="button" class="btn sm" data-blk-add="ramp"><span data-icon="plus" data-size="13"></span>斜坡</button>
+                  <button type="button" class="btn sm" data-blk-add="intervals"><span data-icon="plus" data-size="13"></span>间歇组</button>
+                  <button type="button" class="btn sm" data-blk-add="free"><span data-icon="plus" data-size="13"></span>自由骑</button>
+                </div>
+                <div class="blk-list" id="blkList">${editing.blocks.map((b, i) => blockCardHtml(b, i, editing.blocks.length)).join('')}</div>
+              </div>`
+            : `<textarea id="edText" class="text-input" spellcheck="false">${esc(editing.text)}</textarea>`}
           <div class="ed-side">
             <div class="ed-preview" id="edPreview"></div>
-            <details class="ed-help"><summary>语法说明</summary>${SYNTAX_HELP}</details>
+            ${isBlocks ? `<details class="ed-help"><summary>查看生成的标准文本 DSL</summary><pre class="ed-dsl-pre" id="edDslPre">${esc(editing.text)}</pre></details>` : `<details class="ed-help"><summary>语法说明</summary>${SYNTAX_HELP}</details>`}
           </div>
         </div>
         <div class="actions">
@@ -437,7 +712,11 @@ export function initTraining(ctx) {
         </div>
       </div>`;
     const preview = () => {
-      editing.name = $('edName').value; editing.note = $('edNote').value; editing.text = $('edText').value;
+      editing.name = $('edName').value;
+      editing.note = $('edNote').value;
+      if (!isBlocks && $('edText')) editing.text = $('edText').value;
+      const dslPre = $('edDslPre');
+      if (dslPre) dslPre.textContent = editing.text;
       const { steps, errors } = parseWorkoutText(editing.text);
       const est = steps.length ? estimateWorkout({ steps }, settings.ftp) : null;
       $('edPreview').innerHTML = (steps.length ? `<div class="wk-strip tall">${ctx.stripHtml(steps, settings.ftp)}</div>
@@ -445,7 +724,48 @@ export function initTraining(ctx) {
           <ol class="ed-steps">${steps.map((s) => `<li><b>${fmtTime(s.dur)}</b> ${esc(s.label)} <em>${describe(s)}</em></li>`).join('')}</ol>` : '')
         + (errors.length ? `<div class="ed-errors">${errors.map((x) => `<div>${x.line ? `第 ${x.line} 行：` : ''}${esc(x.msg)}</div>`).join('')}</div>` : '');
     };
-    ['edName', 'edNote', 'edText'].forEach((id) => $(id).addEventListener('input', preview));
+    ['edName', 'edNote'].forEach((id) => $(id).addEventListener('input', preview));
+    if (!isBlocks) $('edText')?.addEventListener('input', preview);
+    else {
+      const onBlockEdit = (ev) => {
+        const inp = ev.target.closest('[data-bf]');
+        const card = inp?.closest('[data-blk-idx]');
+        if (!inp || !card) return;
+        const idx = Number(card.dataset.blkIdx);
+        const blk = editing.blocks[idx];
+        if (!blk) return;
+        const f = inp.dataset.bf;
+        if (f === 'unit') {
+          blk.unit = inp.value === 'w' ? 'w' : 'pct';
+          editing.blocksDirty = true;
+          editing.text = blocksToText(editing.blocks);
+          render();
+          return;
+        }
+        if (f === 'durMin' || f === 'durSec') {
+          const mm = Math.max(0, Number(card.querySelector('[data-bf="durMin"]')?.value) || 0);
+          const ss = Math.max(0, Number(card.querySelector('[data-bf="durSec"]')?.value) || 0);
+          blk.dur = Math.max(5, Math.round(mm * 60 + ss));
+        } else if (f === 'onMin' || f === 'onSec') {
+          const mm = Math.max(0, Number(card.querySelector('[data-bf="onMin"]')?.value) || 0);
+          const ss = Math.max(0, Number(card.querySelector('[data-bf="onSec"]')?.value) || 0);
+          blk.onDur = Math.max(5, Math.round(mm * 60 + ss));
+        } else if (f === 'offMin' || f === 'offSec') {
+          const mm = Math.max(0, Number(card.querySelector('[data-bf="offMin"]')?.value) || 0);
+          const ss = Math.max(0, Number(card.querySelector('[data-bf="offSec"]')?.value) || 0);
+          blk.offDur = Math.max(5, Math.round(mm * 60 + ss));
+        } else if (['reps', 'pct', 'a', 'b', 'onPct', 'offPct'].includes(f)) {
+          blk[f] = Number(inp.value) || 0;
+        } else {
+          blk[f] = inp.value;
+        }
+        editing.blocksDirty = true;
+        editing.text = blocksToText(editing.blocks);
+        preview();
+      };
+      $('blkList')?.addEventListener('input', onBlockEdit);
+      $('blkList')?.addEventListener('change', onBlockEdit);
+    }
     preview();
   }
   function describe(s) {
@@ -456,7 +776,10 @@ export function initTraining(ctx) {
   }
   async function saveEditor() {
     try {
-      const w = makeWorkout({ id: editing.id, name: $('edName').value, note: $('edNote').value, text: $('edText').value,
+      const text = editing.mode === 'blocks'
+        ? (editing.blocksDirty ? blocksToText(editing.blocks) : editing.text)
+        : $('edText').value;
+      const w = makeWorkout({ id: editing.id, name: $('edName').value, note: $('edNote').value, text,
         source: editing.id ? findWorkout(editing.id, state.library)?.source || 'text' : 'text' });
       await store.putWorkout(w);
       ctx.log('info', `已保存课表 ${w.name}（${w.steps.length} 步）`);
@@ -489,6 +812,25 @@ export function initTraining(ctx) {
     }).join('');
     const hz = hb ? HR_ZONES.map((z, i) => `<span><i style="background:${z.color}"></i>Z${z.z} ${z.name} ${i === 0 ? `≤${hb[0]}` : i === 4 ? `>${hb[3]}` : `${hb[i - 1] + 1}–${hb[i]}`}</span>`).join('') : '';
     const hist = [...settings.ftpHistory].reverse();
+    const vt = state.vtAthlete;
+    const vtFormHtml = vt?.form
+      ? `<div class="vt-form-summary">
+          <span><small>TSB 状态</small><b class="${(vt.form.tsb ?? 0) >= 0 ? 'pos' : 'neg'}">${vt.form.tsb != null ? `${vt.form.tsb > 0 ? '+' : ''}${vt.form.tsb.toFixed(1)}` : '--'}</b></span>
+          <span><small>CTL 体能</small><b>${vt.form.ctl != null ? vt.form.ctl.toFixed(1) : '--'}</b></span>
+          <span><small>ATL 疲劳</small><b>${vt.form.atl != null ? vt.form.atl.toFixed(1) : '--'}</b></span>
+          ${vt.form.date ? `<span class="hint" style="margin:0">截至 ${esc(vt.form.date)}</span>` : ''}
+        </div>`
+      : '';
+    const vtSyncSection = window.velorealmDesktop
+      ? `<div class="ath-block wide vt-sync-box">
+          <div class="eyebrow">VeloTrace 生态同步</div>
+          ${vtFormHtml}
+          <div class="ath-actions">
+            <button class="btn sm primary" data-a="vt-sync"><span data-icon="refresh-cw" data-size="14"></span>从 VeloTrace 同步 FTP / 体重 / 最大心率</button>
+            <span class="hint" style="margin:0">同步前会弹出对比预览，经你确认后才会更新本地档案</span>
+          </div>
+        </div>`
+      : '';
     body.innerHTML = `<div class="ath">
       <div class="ath-block wide" style="border-top:0;padding-top:0">
         <div class="eyebrow">跨骑行汇总（共 ${agg.total.count} 次 · 本月 ${agg.month.ym}）</div>
@@ -500,6 +842,7 @@ export function initTraining(ctx) {
         </div>
         ${agg.allTimeCurve.length >= 2 ? '<canvas class="curve-chart" id="athCurveChart"></canvas>' : '<p class="hint">完成至少一次骑行后将在此展示历史最佳功率曲线。</p>'}
       </div>
+      ${vtSyncSection}
       <div class="ath-grid">${FIELDS.map(([k, label, unit, lo, hi, hint]) => `<label class="row" title="${esc(hint)}"><span>${esc(label)}${hint ? `<small>${esc(hint)}</small>` : ''}</span>
         <span class="num-input"><input data-ath="${esc(k)}" type="number" min="${lo}" max="${hi}" step="${k === 'wPrimeKj' ? 0.5 : 1}" value="${esc(settings[k] ?? '')}" placeholder="未填"><em>${esc(unit)}</em></span></label>`).join('')}</div>
       <div class="ath-side">

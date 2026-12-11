@@ -1,14 +1,16 @@
-// 设备层：蓝牙 FTMS 骑行台、蓝牙心率带、独立蓝牙功率计（CPS 0x1818）、键盘模拟骑行台。统一事件接口：
-//   'data'   detail: { power?, cadence?, speedKmh?, heartRate? }
-//   'status' detail: { state: 'connecting'|'connected'|'reconnecting'|'disconnected'|'error', text }
-//   'log'    detail: { dir: 'tx'|'rx'|'info'|'err', text }
+// 设备层：蓝牙 FTMS 骑行台、蓝牙心率带、独立蓝牙功率计（CPS 0x1818）、独立踏频/速度计（CSC 0x1816）、键盘模拟骑行台。统一事件接口：
+//   'data'           detail: { power?, cadence?, speedKmh?, heartRate? }
+//   'status'         detail: { state: 'connecting'|'connected'|'reconnecting'|'disconnected'|'error', text }
+//   'machine-status' detail: parseMachineStatus() 结果（如 Spindown 校准引导）
+//   'log'            detail: { dir: 'tx'|'rx'|'info'|'err', text }
 import {
   UUID, OP, encodeRequestControl, encodeStart, encodeSimulation, encodeTargetPower, encodeTargetResistance,
-  parseControlResponse, parseFeature, parsePowerRange, parseResistanceRange, parseIndoorBikeData, encodeIndoorBikeData,
-  parseHeartRate, parseCyclingPowerMeasurement, computeCrankCadence, hex,
+  encodeSpinDownStart, encodeSpinDownIgnore,
+  parseControlResponse, parseMachineStatus, parseFeature, parsePowerRange, parseResistanceRange, parseIndoorBikeData, encodeIndoorBikeData,
+  parseHeartRate, parseCyclingPowerMeasurement, computeCrankCadence, parseCscMeasurement, computeCscMetrics, hex,
 } from './ftms-codec.js';
 
-const OP_NAME = { 0x00: '请求控制', 0x04: '目标阻力', 0x05: '目标功率', 0x07: '开始', 0x11: '坡度模拟' };
+const OP_NAME = { 0x00: '请求控制', 0x04: '目标阻力', 0x05: '目标功率', 0x07: '开始', 0x11: '坡度模拟', 0x13: 'Spindown 校准' };
 
 class Device extends EventTarget {
   emit(type, detail) { this.dispatchEvent(new CustomEvent(type, { detail })); }
@@ -220,6 +222,20 @@ export class FtmsTrainer extends Device {
       }
     }, { signal });
     await bikeData.startNotifications();
+    try {
+      const machineStatus = await svc.getCharacteristic(UUID.MACHINE_STATUS);
+      machineStatus.addEventListener('characteristicvaluechanged', (e) => {
+        try {
+          const st = parseMachineStatus(e.target.value);
+          if (!st) return;
+          this.log('rx', `设备状态：${st.text}`);
+          this.emit('machine-status', st);
+        } catch (err) {
+          this.log('err', `解析设备状态失败：${err.message}`);
+        }
+      }, { signal });
+      await machineStatus.startNotifications();
+    } catch { /* 可选特征 0x2ADA */ }
 
     const ctl = await this.command(encodeRequestControl());
     if (!ctl) throw new Error('骑行台未响应控制请求（超时或写入失败）');
@@ -295,6 +311,12 @@ export class FtmsTrainer extends Device {
     if (this.features && !this.features.resistanceTarget) return Promise.resolve(null);
     const clamped = clampTargetResistance(level, this.resistanceRange);
     return this.command(encodeTargetResistance(clamped));
+  }
+  startSpinDown() {
+    return this.command(encodeSpinDownStart());
+  }
+  ignoreSpinDown() {
+    return this.command(encodeSpinDownIgnore());
   }
 
   async onDisconnected() {
@@ -575,6 +597,184 @@ export class CyclingPowerMeter extends Device {
   }
 }
 
+/** 独立蓝牙踏频/速度传感器（Cycling Speed and Cadence Service 0x1816 / 0x2A5B） */
+export class CadenceSpeedSensor extends Device {
+  constructor({ wheelCircMm = 2096, staleMs = 2600, nowFn = () => Date.now() } = {}) {
+    super();
+    this.kind = 'csc';
+    this.wheelCircMm = wheelCircMm;
+    this._staleMs = Math.max(50, Number(staleMs) || 2600);
+    this._now = nowFn;
+    this.state = 'disconnected';
+    this.userDisconnect = false;
+    this._ac = null;
+    this._devAc = null;
+    this._reconnecting = false;
+    this._lastCrank = null;
+    this._lastWheel = null;
+    this._lastCrankChangedAt = 0;
+    this._lastCadence = null;
+    this._watchdog = null;
+  }
+  _clearWatchdog() {
+    if (this._watchdog != null) {
+      clearTimeout(this._watchdog);
+      this._watchdog = null;
+    }
+  }
+  _armWatchdog() {
+    this._clearWatchdog();
+    this._watchdog = setTimeout(() => {
+      this._watchdog = null;
+      if (this.state === 'connected' && (this._lastCadence ?? 0) > 0) {
+        this._lastCadence = 0;
+        this.emit('data', { cadence: 0 });
+      }
+    }, this._staleMs);
+  }
+  async _attachAndSetup(device) {
+    this.device = device;
+    this.name = this.device.name || '踏频/速度计';
+    this._devAc = new AbortController();
+    this.device.addEventListener('gattserverdisconnected', () => this.onDisconnected(), { signal: this._devAc.signal });
+    try {
+      await this.setup();
+    } catch (e) {
+      this.userDisconnect = true;
+      this._clearWatchdog();
+      this._ac?.abort();
+      this._devAc?.abort();
+      this._devAc = null;
+      try { if (this.device?.gatt?.connected) this.device.gatt.disconnect(); } catch { /* ignore */ }
+      throw e;
+    }
+  }
+  async connect() {
+    this.userDisconnect = false;
+    this._devAc?.abort();
+    this._devAc = null;
+    this.status('connecting', '选择踏频/速度计…');
+    notifyDesktopChooserRole('csc');
+    const device = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [UUID.CSC_SERVICE] }],
+      optionalServices: [UUID.CSC_SERVICE],
+    });
+    await this._attachAndSetup(device);
+  }
+  async connectRemembered(pref) {
+    const device = await findRememberedBluetoothDevice(pref);
+    if (!device) return false;
+    this.userDisconnect = false;
+    this._devAc?.abort();
+    this._devAc = null;
+    try {
+      await this._attachAndSetup(device);
+      return true;
+    } catch (e) {
+      this.log('info', `自动重连上次踏频/速度计失败：${e.message}`);
+      this.status('disconnected', '已断开');
+      return false;
+    }
+  }
+  async setup() {
+    this._clearWatchdog();
+    this._ac?.abort();
+    this._ac = new AbortController();
+    this._lastCrank = null;
+    this._lastWheel = null;
+    this._lastCrankChangedAt = 0;
+    this._lastCadence = null;
+    const { signal } = this._ac;
+    this.status('connecting', `连接 ${this.name}…`);
+    const svc = await (await this.device.gatt.connect()).getPrimaryService(UUID.CSC_SERVICE);
+    const ch = await svc.getCharacteristic(UUID.CSC_MEASUREMENT);
+    ch.addEventListener('characteristicvaluechanged', (e) => {
+      try {
+        const d = parseCscMeasurement(e.target.value);
+        if (!d) return;
+        const now = this._now();
+        const out = {};
+        // 独立处理曲柄包：双模传感器交替推送轮圈包与曲柄包时互不覆盖基线
+        if (d.crankRevs != null && d.crankEventTime != null) {
+          if (this._lastCrank) {
+            const wallGap = now - this._lastCrank.wallMs;
+            if (wallGap > 55000) {
+              // 超过 55 s 防 16-bit 64 s 计时器回绕产出假尖刺，仅重设基线
+              this._lastCrankChangedAt = now;
+            } else {
+              const m = computeCscMetrics(this._lastCrank, d, this.wheelCircMm);
+              if (m.cadence != null) {
+                this._lastCadence = m.cadence;
+                this._lastCrankChangedAt = now;
+                out.cadence = m.cadence;
+                this._armWatchdog();
+              } else if (now - this._lastCrankChangedAt >= this._staleMs) {
+                this._lastCadence = 0;
+                out.cadence = 0;
+                this._clearWatchdog();
+              } else if (this._lastCadence != null) {
+                out.cadence = this._lastCadence;
+              }
+            }
+          } else {
+            this._lastCrankChangedAt = now;
+          }
+          this._lastCrank = { crankRevs: d.crankRevs, crankEventTime: d.crankEventTime, wallMs: now };
+        }
+        // 独立处理车轮包
+        if (d.wheelRevs != null && d.wheelEventTime != null) {
+          if (this._lastWheel && now - this._lastWheel.wallMs <= 55000) {
+            const m = computeCscMetrics(this._lastWheel, d, this.wheelCircMm);
+            if (m.speedKmh != null) out.speedKmh = m.speedKmh;
+          }
+          this._lastWheel = { wheelRevs: d.wheelRevs, wheelEventTime: d.wheelEventTime, wallMs: now };
+        }
+        if (Object.keys(out).length) this.emit('data', out);
+      } catch (err) {
+        this.log('err', `解析踏频/速度计失败：${err.message}`);
+      }
+    }, { signal });
+    await ch.startNotifications();
+    this.status('connected', this.name);
+  }
+  async onDisconnected() {
+    this._clearWatchdog();
+    this._ac?.abort();
+    const devSignal = this._devAc?.signal;
+    if (this.userDisconnect || !devSignal || devSignal.aborted) {
+      this._devAc?.abort();
+      this._devAc = null;
+      this.status('disconnected', '已断开');
+      return;
+    }
+    if (this._reconnecting) return;
+    this._reconnecting = true;
+    try {
+      for (let i = 1; i <= 5; i++) {
+        this.status('reconnecting', `踏频/速度计中断，重连第 ${i} 次…`);
+        await waitCancelable(1000 * i, devSignal);
+        if (this.userDisconnect || !devSignal || devSignal.aborted) { this.status('disconnected', '已断开'); return; }
+        try { await this.setup(); return; } catch (e) { this.log('err', `踏频/速度计重连失败：${e.message}`); }
+        if (this.userDisconnect || !devSignal || devSignal.aborted) { this.status('disconnected', '已断开'); return; }
+      }
+      this._devAc?.abort();
+      this._devAc = null;
+      this.status('disconnected', '踏频/速度计重连失败');
+    } finally {
+      this._reconnecting = false;
+    }
+  }
+  disconnect() {
+    this.userDisconnect = true;
+    this._clearWatchdog();
+    this._ac?.abort();
+    this._devAc?.abort();
+    this._devAc = null;
+    this.device?.gatt?.connected && this.device.gatt.disconnect();
+    this.status('disconnected', '已断开');
+  }
+}
+
 /**
  * 键盘模拟骑行台：骑手按设定功率输出（↑↓ 调节），踏频随坡度变化。
  * 收到的控制指令同样经过编码，并在日志中显示字节，便于对照真机。
@@ -615,5 +815,24 @@ export class SimulatedTrainer extends Device {
     this.log('tx', `目标阻力  ${hex(encodeTargetResistance(this.resistanceLevel))}`);
     return Promise.resolve({ ok: true });
   }
-  disconnect() { clearInterval(this.timer); this.status('disconnected', '已停止'); }
+  startSpinDown() {
+    this.log('tx', `Spindown 校准  ${hex(encodeSpinDownStart())}`);
+    this._clearSpinTimers();
+    this._spinTimers = [
+      setTimeout(() => this.emit('machine-status', { op: 0x14, kind: 'spindown', spinDownCode: 0x01, spinDownState: 'requested', text: '已请求 Spindown 校准，请加速至目标速度' }), 200),
+      setTimeout(() => this.emit('machine-status', { op: 0x14, kind: 'spindown', spinDownCode: 0x04, spinDownState: 'stop-pedaling', text: '已达目标速度，请立即停止踩踏并让飞轮自由滑行' }), 2400),
+      setTimeout(() => this.emit('machine-status', { op: 0x14, kind: 'spindown', spinDownCode: 0x02, spinDownState: 'success', text: 'Spindown 校准成功' }), 4800),
+    ];
+    return Promise.resolve({ ok: true, result: 0x01, text: '成功', targetSpeedLowKmh: 35, targetSpeedHighKmh: 38 });
+  }
+  ignoreSpinDown() {
+    this._clearSpinTimers();
+    this.log('tx', `取消 Spindown  ${hex(encodeSpinDownIgnore())}`);
+    return Promise.resolve({ ok: true, result: 0x01, text: '成功' });
+  }
+  _clearSpinTimers() {
+    for (const t of this._spinTimers || []) clearTimeout(t);
+    this._spinTimers = [];
+  }
+  disconnect() { this._clearSpinTimers(); clearInterval(this.timer); this.status('disconnected', '已停止'); }
 }

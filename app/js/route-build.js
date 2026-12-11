@@ -157,14 +157,19 @@ export function parseFitRoute(rawBytes) {
   return { name, points };
 }
 
-/** 沿线按固定间距重采样；ele 为 null 的点不参与高程插值（之后另取高程） */
-export function resample(points, step = STEP_M) {
+/** 沿线按固定间距重采样；ele 为 null 的点不参与高程插值（之后另取高程）；超过长度上限提前报错防止漂移点 OOM */
+export function resample(points, step = STEP_M, maxLengthM = MAX_LENGTH_M) {
   const pts = points.filter((p, i) => i === 0 || haversine(points[i - 1].lon, points[i - 1].lat, p.lon, p.lat) > 0.01);
   const out = [{ ...pts[0] }];
   let carry = 0;
+  let totalApprox = 0;
   for (let i = 1; i < pts.length; i++) {
     const a = pts[i - 1], b = pts[i];
     const seg = haversine(a.lon, a.lat, b.lon, b.lat);
+    totalApprox += seg;
+    if (maxLengthM > 0 && totalApprox > maxLengthM + step * 2) {
+      throw new Error(`路线太长（${(totalApprox / 1000).toFixed(0)} km，上限 ${maxLengthM / 1000} km）`);
+    }
     let pos = step - carry;
     while (pos <= seg && seg > 0) {
       const t = pos / seg;
@@ -300,6 +305,68 @@ export async function buildRouteFromTcx(text, opt = {}) {
 /** 由 FIT 二进制生成路线 JSON（schema velorealm.route/1） */
 export async function buildRouteFromFit(bytes, opt = {}) {
   return buildRouteFromPoints(parseFitRoute(bytes), { ...opt, format: 'FIT' });
+}
+
+/**
+ * 由 VeloTrace `velotrace.ride-package` v1 数据包生成室内复骑路线 JSON（schema velorealm.route/1）。
+ * 提取有效 GPS / 海拔点，沿用重采样、Hampel 去尖刺、高斯平滑与坡度算法，记录 source='velotrace' 与 velotraceActivityId。
+ */
+export async function buildRouteFromRidePackage(pkg, opt = {}) {
+  if (!pkg || typeof pkg !== 'object' || pkg.format !== 'velotrace.ride-package' || pkg.format_version !== 1) {
+    throw new Error('不是有效的 VeloTrace ride-package（仅支持 format_version = 1）');
+  }
+  if (!Array.isArray(pkg.points) || pkg.points.length < 2) {
+    throw new Error('VeloTrace 活动缺少足够的 GPS 轨迹点，无法生成室内复骑路线');
+  }
+  const timed = [];
+  let hasAnyTime = false;
+  let needsSort = false;
+  let prevMs = -Infinity;
+  for (let idx = 0; idx < pkg.points.length; idx++) {
+    const pt = pkg.points[idx];
+    if (!pt || typeof pt !== 'object') continue;
+    if (pt.lat == null || pt.lon == null || pt.lat === '' || pt.lon === '' || typeof pt.lat === 'boolean' || typeof pt.lon === 'boolean') continue;
+    const lat = Number(pt.lat);
+    const lon = Number(pt.lon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) continue;
+    const rawEleVal = (pt.elevation_m != null && pt.elevation_m !== '' && typeof pt.elevation_m !== 'boolean')
+      ? Number(pt.elevation_m)
+      : ((pt.ele != null && pt.ele !== '' && typeof pt.ele !== 'boolean') ? Number(pt.ele) : null);
+    const ms = pt.time != null ? Date.parse(pt.time) : NaN;
+    if (Number.isFinite(ms)) {
+      hasAnyTime = true;
+      if (ms < prevMs) needsSort = true;
+      prevMs = ms;
+    }
+    timed.push({ lat, lon, ele: rawEleVal != null && Number.isFinite(rawEleVal) ? rawEleVal : null, ms, idx });
+  }
+  if (hasAnyTime && needsSort) {
+    timed.sort((a, b) => {
+      const af = Number.isFinite(a.ms), bf = Number.isFinite(b.ms);
+      if (af && bf && a.ms !== b.ms) return a.ms - b.ms;
+      return a.idx - b.idx;
+    });
+  }
+  const points = timed.map(({ lat, lon, ele }) => ({ lat, lon, ele }));
+  if (points.length < 2) {
+    throw new Error('该 VeloTrace 活动没有有效的 GPS 坐标（可能是纯室内骑行）');
+  }
+  const act = pkg.activity && typeof pkg.activity === 'object' ? pkg.activity : {};
+  const actName = String(act.name || '').trim() || 'VeloTrace 实骑路线';
+  const actId = act.id != null ? String(act.id).trim() : null;
+  const route = await buildRouteFromPoints(
+    { name: actName, points },
+    { ...opt, format: 'VeloTrace', fallbackName: actName },
+  );
+  const startDay = typeof act.start_time === 'string' && act.start_time.length >= 10 ? act.start_time.slice(0, 10) : null;
+  return {
+    ...route,
+    source: 'velotrace',
+    velotraceActivityId: actId || null,
+    region: 'VeloTrace 导入',
+    description: `来自 VeloTrace 实骑复骑${startDay ? `（${startDay}）` : ''}`,
+    attribution: ['来自 VeloTrace 实骑活动', ...route.attribution.filter((a) => !a.startsWith('用户导入'))],
+  };
 }
 
 /** 按扩展名导入路线文件：支持 .gpx / .tcx / .fit */

@@ -2,6 +2,7 @@
 // window. There is no backend; rides, history and settings stay in the window's IndexedDB / localStorage.
 const { app, BrowserWindow, Menu, dialog, ipcMain, net, powerSaveBlocker, protocol, session, shell } = require('electron')
 const { sendFitFile } = require('./velotrace-upload')
+const { createVeloTraceBridge } = require('./velotrace-bridge')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -360,6 +361,11 @@ ipcMain.on('desktop:ride-active', (event, active, saving) => {
   finishSavePending = !!saving
 })
 
+const veloTraceBridge = createVeloTraceBridge({
+  fetch: (url, options) => net.fetch(url, options),
+  detectVeloTrace,
+})
+
 ipcMain.handle('desktop:velotrace-status', (event) => {
   if (!win || event.sender !== win.webContents) return { running: false, url: null }
   return detectVeloTrace()
@@ -368,6 +374,21 @@ ipcMain.handle('desktop:velotrace-status', (event) => {
 ipcMain.handle('desktop:velotrace-upload', (event, payload) => {
   if (!win || event.sender !== win.webContents) return { ok: false, error: '未授权请求' }
   return uploadFitToVeloTrace(payload?.filename, payload?.bytes, payload?.retryOf)
+})
+
+ipcMain.handle('desktop:velotrace-athlete', (event) => {
+  if (!win || event.sender !== win.webContents) return { ok: false, error: '未授权请求' }
+  return veloTraceBridge.getVeloTraceAthleteSummary()
+})
+
+ipcMain.handle('desktop:velotrace-activities', (event, limit = 30) => {
+  if (!win || event.sender !== win.webContents) return { ok: false, error: '未授权请求' }
+  return veloTraceBridge.listVeloTraceActivities(limit)
+})
+
+ipcMain.handle('desktop:velotrace-ride-package', (event, activityId) => {
+  if (!win || event.sender !== win.webContents) return { ok: false, error: '未授权请求' }
+  return veloTraceBridge.fetchVeloTraceRidePackage(activityId)
 })
 
 ipcMain.handle('desktop:velotrace-open', async (event, rawPath = '/') => {

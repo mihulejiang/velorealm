@@ -1,5 +1,5 @@
-// FTMS（Fitness Machine Service, 0x1826）、心率（0x180D）与独立功率计 CPS（0x1818）的纯编解码函数，不依赖浏览器，可在 Node 中测试。
-// 规范：Bluetooth SIG FTMS v1.0（Indoor Bike Data 4.9；Control Point 4.16；Feature 4.3）；CPS v1.1（0x2A63）。
+// FTMS（Fitness Machine Service, 0x1826）、心率（0x180D）、独立功率计 CPS（0x1818）与踏频速度计 CSC（0x1816）的纯编解码函数，不依赖浏览器，可在 Node 中测试。
+// 规范：Bluetooth SIG FTMS v1.0（Indoor Bike Data 4.9；Control Point 4.16；Machine Status 4.17；Feature 4.3）；CPS v1.1（0x2A63）；CSC v1.0（0x2A5B）。
 
 export const UUID = {
   FTMS_SERVICE: 0x1826,
@@ -14,6 +14,8 @@ export const UUID = {
   HR_MEASUREMENT: 0x2a37,
   CPS_SERVICE: 0x1818,
   CPS_MEASUREMENT: 0x2a63,
+  CSC_SERVICE: 0x1816,
+  CSC_MEASUREMENT: 0x2a5b,
 };
 
 export const OP = {
@@ -24,7 +26,28 @@ export const OP = {
   START_RESUME: 0x07,
   STOP_PAUSE: 0x08,
   SET_INDOOR_BIKE_SIMULATION: 0x11,
+  SPIN_DOWN_CONTROL: 0x13,
   RESPONSE: 0x80,
+};
+
+export const SPIN_DOWN_STATUS = {
+  0x01: '已请求 Spindown 校准，请加速至目标速度',
+  0x02: 'Spindown 校准成功',
+  0x03: 'Spindown 校准失败，请重试',
+  0x04: '已达目标速度，请立即停止踩踏并让飞轮自由滑行',
+};
+
+export const MACHINE_STATUS_OP = {
+  RESET: 0x01,
+  STOPPED_OR_PAUSED: 0x02,
+  STARTED_OR_RESUMED: 0x04,
+  TARGET_SPEED_CHANGED: 0x05,
+  TARGET_INCLINE_CHANGED: 0x06,
+  TARGET_RESISTANCE_CHANGED: 0x07,
+  TARGET_POWER_CHANGED: 0x08,
+  SIMULATION_CHANGED: 0x12,
+  SPIN_DOWN_STATUS: 0x14,
+  CONTROL_LOST: 0xff,
 };
 
 export const RESULT = { 0x01: '成功', 0x02: '不支持该指令', 0x03: '参数无效', 0x04: '执行失败', 0x05: '未获得控制权' };
@@ -70,11 +93,59 @@ export function encodeSimulation({ grade, windSpeed = 0, crr = 0.004, cw = 0.51 
   return new Uint8Array(b.buffer);
 }
 
-/** 解析控制点应答：0x80, 请求 opcode, 结果码 */
+/** 0x13 启动 Spindown 校准（0x01 = Start） */
+export const encodeSpinDownStart = () => new Uint8Array([OP.SPIN_DOWN_CONTROL, 0x01]);
+/** 0x13 忽略/取消 Spindown 校准（0x02 = Ignore） */
+export const encodeSpinDownIgnore = () => new Uint8Array([OP.SPIN_DOWN_CONTROL, 0x02]);
+
+/** 解析控制点应答：0x80, 请求 opcode, 结果码；Spindown 成功时附加目标速度上下限（0.01 km/h） */
 export function parseControlResponse(dv) {
-  if (dv.byteLength < 3 || dv.getUint8(0) !== OP.RESPONSE) return null;
+  if (!dv || dv.byteLength < 3 || dv.getUint8(0) !== OP.RESPONSE) return null;
+  const requestOp = dv.getUint8(1);
   const result = dv.getUint8(2);
-  return { requestOp: dv.getUint8(1), result, ok: result === 0x01, text: RESULT[result] ?? `未知(${result})` };
+  const out = { requestOp, result, ok: result === 0x01, text: RESULT[result] ?? `未知(${result})` };
+  if (requestOp === OP.SPIN_DOWN_CONTROL && result === 0x01 && dv.byteLength >= 7) {
+    out.targetSpeedLowKmh = dv.getUint16(3, true) / 100;
+    out.targetSpeedHighKmh = dv.getUint16(5, true) / 100;
+  }
+  return out;
+}
+
+/**
+ * 解析 Fitness Machine Status（0x2ADA）。
+ * 重点覆盖 Spindown 校准状态（0x14：0x01 请求 / 0x02 成功 / 0x03 失败 / 0x04 停踩滑行）及常见状态通知。
+ */
+export function parseMachineStatus(dv) {
+  if (!dv || dv.byteLength < 1) return null;
+  const op = dv.getUint8(0);
+  if (op === MACHINE_STATUS_OP.SPIN_DOWN_STATUS) {
+    const code = dv.byteLength >= 2 ? dv.getUint8(1) : 0;
+    const kind = code === 0x01 ? 'requested' : code === 0x02 ? 'success' : code === 0x03 ? 'error' : code === 0x04 ? 'stop-pedaling' : 'unknown';
+    return {
+      op,
+      kind: 'spindown',
+      spinDownCode: code,
+      spinDownState: kind,
+      text: SPIN_DOWN_STATUS[code] ?? `Spindown 状态(${code})`,
+    };
+  }
+  if (op === MACHINE_STATUS_OP.RESET) return { op, kind: 'reset', text: '设备已重置' };
+  if (op === MACHINE_STATUS_OP.STOPPED_OR_PAUSED) {
+    const reason = dv.byteLength >= 2 ? dv.getUint8(1) : 0;
+    return { op, kind: 'stopped', reason, text: reason === 0x02 ? '骑行台已暂停' : '骑行台已停止' };
+  }
+  if (op === MACHINE_STATUS_OP.STARTED_OR_RESUMED) return { op, kind: 'started', text: '骑行台已开始/恢复' };
+  if (op === MACHINE_STATUS_OP.TARGET_POWER_CHANGED && dv.byteLength >= 3) {
+    const watts = dv.getInt16(1, true);
+    return { op, kind: 'target-power', watts, text: `目标功率已变更为 ${watts} W` };
+  }
+  if (op === MACHINE_STATUS_OP.TARGET_RESISTANCE_CHANGED && dv.byteLength >= 3) {
+    const level = dv.getInt16(1, true) / 10;
+    return { op, kind: 'target-resistance', level, text: `目标阻力已变更为 ${level}` };
+  }
+  if (op === MACHINE_STATUS_OP.SIMULATION_CHANGED) return { op, kind: 'simulation', text: '坡度模拟参数已更新' };
+  if (op === MACHINE_STATUS_OP.CONTROL_LOST) return { op, kind: 'control-lost', text: '控制权已丢失' };
+  return { op, kind: 'other', text: `状态码 0x${op.toString(16).padStart(2, '0')}` };
 }
 
 /** 解析 Fitness Machine Feature（两个 uint32） */
@@ -205,6 +276,82 @@ export function computeCrankCadence(prev, curr) {
   const rpm = (dRevs / (dTime / 1024)) * 60;
   if (!Number.isFinite(rpm) || rpm < 0 || rpm > 250) return null;
   return Math.round(rpm * 10) / 10;
+}
+
+/**
+ * 解析标准蓝牙踏频/速度传感器 CSC Measurement（0x2A5B）。
+ * flags bit0 = 车轮圈数（uint32）+ 车轮事件时间（uint16，1/1024 s）；
+ * flags bit1 = 曲柄圈数（uint16）+ 曲柄事件时间（uint16，1/1024 s）。
+ */
+export function parseCscMeasurement(dv) {
+  if (!dv || dv.byteLength < 1) return null;
+  const flags = dv.getUint8(0);
+  const len = dv.byteLength;
+  const out = { flags };
+  let o = 1;
+  if (flags & 0x01) {
+    if (o + 6 > len) return null;
+    out.wheelRevs = dv.getUint32(o, true);
+    out.wheelEventTime = dv.getUint16(o + 4, true);
+    o += 6;
+  }
+  if (flags & 0x02) {
+    if (o + 4 > len) return null;
+    out.crankRevs = dv.getUint16(o, true);
+    out.crankEventTime = dv.getUint16(o + 2, true);
+    o += 4;
+  }
+  if (out.wheelRevs == null && out.crankRevs == null) return null;
+  return out;
+}
+
+/** 构造 CSC Measurement 包（供测试使用） */
+export function encodeCscMeasurement({ wheelRevs = null, wheelEventTime = null, crankRevs = null, crankEventTime = null } = {}) {
+  const hasWheel = wheelRevs != null && wheelEventTime != null;
+  const hasCrank = crankRevs != null && crankEventTime != null;
+  let flags = 0;
+  if (hasWheel) flags |= 0x01;
+  if (hasCrank) flags |= 0x02;
+  const len = 1 + (hasWheel ? 6 : 0) + (hasCrank ? 4 : 0);
+  const b = new DataView(new ArrayBuffer(len));
+  let o = 0;
+  b.setUint8(o++, flags);
+  if (hasWheel) {
+    b.setUint32(o, wheelRevs >>> 0, true); o += 4;
+    b.setUint16(o, wheelEventTime & 0xffff, true); o += 2;
+  }
+  if (hasCrank) {
+    b.setUint16(o, crankRevs & 0xffff, true); o += 2;
+    b.setUint16(o, crankEventTime & 0xffff, true); o += 2;
+  }
+  return b;
+}
+
+/**
+ * 由相邻两次 CSC 测量推算踏频（rpm）与轮速（km/h），处理 16 位时间/曲柄与 32 位轮圈无符号回绕。
+ * @param {object} prev 上一帧 parseCscMeasurement 结果
+ * @param {object} curr 当前帧 parseCscMeasurement 结果
+ * @param {number} [wheelCircMm=2096] 车轮周长（mm，默认 700×23c = 2096 mm）
+ * @returns {{ cadence: number|null, speedKmh: number|null }}
+ */
+export function computeCscMetrics(prev, curr, wheelCircMm = 2096) {
+  let cadence = null;
+  let speedKmh = null;
+  if (prev && curr) {
+    cadence = computeCrankCadence(prev, curr);
+    if (prev.wheelRevs != null && curr.wheelRevs != null && prev.wheelEventTime != null && curr.wheelEventTime != null && wheelCircMm > 0) {
+      const dWheel = (curr.wheelRevs - prev.wheelRevs) >>> 0;
+      const dTime = (curr.wheelEventTime - prev.wheelEventTime) & 0xffff;
+      if (dWheel > 0 && dWheel < 1000 && dTime > 0) {
+        const mps = (dWheel * (wheelCircMm / 1000)) / (dTime / 1024);
+        const kmh = mps * 3.6;
+        if (Number.isFinite(kmh) && kmh >= 0 && kmh <= 120) {
+          speedKmh = Math.round(kmh * 10) / 10;
+        }
+      }
+    }
+  }
+  return { cadence, speedKmh };
 }
 
 export const hex = (u8) => Array.from(u8, (x) => x.toString(16).padStart(2, '0')).join(' ');

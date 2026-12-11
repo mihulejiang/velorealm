@@ -7,6 +7,9 @@ contextBridge.exposeInMainWorld('velorealmDesktop', {
   setPowerSaveBlocker: (active) => ipcRenderer.invoke('desktop:power-save', !!active),
   setRideActive: (active, saving) => ipcRenderer.send('desktop:ride-active', !!active, !!saving),
   getVeloTraceStatus: () => ipcRenderer.invoke('desktop:velotrace-status'),
+  getVeloTraceAthleteSummary: () => ipcRenderer.invoke('desktop:velotrace-athlete'),
+  listVeloTraceActivities: (limit = 30) => ipcRenderer.invoke('desktop:velotrace-activities', limit),
+  fetchVeloTraceRidePackage: (activityId) => ipcRenderer.invoke('desktop:velotrace-ride-package', activityId),
   sendFitToVeloTrace: (filename, bytes, retryOf) =>
     ipcRenderer.invoke('desktop:velotrace-upload', {
       filename: String(filename || 'ride.fit'),

@@ -3,10 +3,11 @@
 //   velorealm://route/<id>
 //   velorealm://training[/plan|library|athlete]
 //   velorealm://workout/<id>
-//   velorealm://open?route=<id>&workout=<id>&tab=<plan|library|athlete|history>
+//   velorealm://open?route=<id>&workout=<id>&tab=<plan|library|athlete|history>&velotrace_activity=<id>
 
 const TRAINING_TABS = new Set(['plan', 'library', 'athlete']);
 const OPEN_TABS = new Set(['plan', 'library', 'athlete', 'history']);
+const SAFE_ID_RE = /^[0-9A-Za-z_-]{1,128}$/;
 
 function safeDecode(raw) {
   try {
@@ -50,8 +51,11 @@ export function parseDeepLink(rawUrl) {
     const workoutId = cleanParam(u.searchParams.get('workout'));
     const rawTab = cleanParam(u.searchParams.get('tab'))?.toLowerCase() || null;
     const tab = rawTab && OPEN_TABS.has(rawTab) ? rawTab : null;
-    if (!routeId && !workoutId && !tab) return { kind: 'open', routeId: null, workoutId: null, tab: null };
-    return { kind: 'open', routeId, workoutId, tab };
+    const rawVtAct = cleanParam(u.searchParams.get('velotrace_activity'));
+    const velotraceActivityId = rawVtAct && SAFE_ID_RE.test(rawVtAct) ? rawVtAct : null;
+    const out = { kind: 'open', routeId, workoutId, tab };
+    if (velotraceActivityId) out.velotraceActivityId = velotraceActivityId;
+    return out;
   }
   return null;
 }
