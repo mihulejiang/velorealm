@@ -1,6 +1,6 @@
 # VeloRealm
 
-虚拟骑行应用（当前桌面外壳版本 `v0.1.0`）：用蓝牙 FTMS 智能骑行台和心率带，在 3D 地形上骑真实路线，坡度实时下发给骑行台。与 [VeloTrace](https://github.com/mihulejiang/velotrace)、VeloCut 同属 Velo 套件暗色体系，采用 VeloRealm 品牌蓝视觉标识。
+虚拟骑行应用（当前桌面外壳版本 `v1.0.0`）：用蓝牙 FTMS 智能骑行台和心率带，在 3D 地形上骑真实路线，坡度实时下发给骑行台。与 [VeloTrace](https://github.com/mihulejiang/velotrace)、VeloCut 同属 Velo 套件暗色体系，采用 VeloRealm 品牌蓝视觉标识。
 
 > 状态：核心骑行、训练与桌面壳功能已完成，但还没有在真实骑行台上测试过。蓝牙配对、各品牌固件兼容和实际骑感仍待真机验证。
 
@@ -22,7 +22,7 @@ python3 tools/serve.py
 
 `tools/serve.py` 默认绑定 `127.0.0.1:8765`，发送 `Cache-Control: no-store` 避免缓存旧模块，且与桌面壳一致严格只开放 `/app/` 与 `/routes/`。启动后打开 http://127.0.0.1:8765/app/。
 
-**桌面版**（Electron `v0.1.0`，macOS 14+ / Windows）：见 [desktop/README.md](desktop/README.md)。
+**桌面版**（Electron `v1.0.0`，macOS 14+ / Windows）：见 [desktop/README.md](desktop/README.md)。
 
 **测试**：
 
