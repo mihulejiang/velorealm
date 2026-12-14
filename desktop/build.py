@@ -155,6 +155,8 @@ def package_windows(app_dir: Path, app_version: str) -> Path:
 
 
 def main() -> int:
+    # The Windows runner's console is cp1252; the build log is Chinese.
+    sys.stdout.reconfigure(encoding="utf-8")
     if not (IS_MAC or IS_WIN):
         raise SystemExit("桌面安装包只在 macOS 或 Windows 上构建")
     app_version = version()
