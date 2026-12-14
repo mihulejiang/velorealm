@@ -80,15 +80,16 @@ def stage_content(dest: Path) -> None:
 
 def package_electron(content: Path, app_version: str) -> Path:
     """打包 Electron 外壳，再把网页内容移进去作为 ``velorealm``；返回 packager 输出目录。"""
-    npm, npx = ("npm.cmd", "npx.cmd") if IS_WIN else ("npm", "npx")
+    npm = "npm.cmd" if IS_WIN else "npm"
     run(npm, "ci", "--no-audit", "--no-fund", cwd=SHELL)
+    # Run the packager with node directly: npx.cmd goes through cmd.exe, which eats the ^ and | of --ignore.
+    packager = SHELL / "node_modules" / "@electron" / "packager" / "bin" / "electron-packager.mjs"
     target = "win32" if IS_WIN else "darwin"
     icon = ROOT / "desktop" / ("icon.ico" if IS_WIN else "icon.icns")
     mac_only = [] if IS_WIN else [f"--app-bundle-id={BUNDLE_ID}"]
     run(
-        npx,
-        "--no-install",
-        "electron-packager",
+        "node",
+        packager,
         SHELL,
         NAME,
         f"--platform={target}",
@@ -155,6 +156,8 @@ def package_windows(app_dir: Path, app_version: str) -> Path:
 
 
 def main() -> int:
+    # The Windows runner's console is cp1252; the build log is Chinese.
+    sys.stdout.reconfigure(encoding="utf-8")
     if not (IS_MAC or IS_WIN):
         raise SystemExit("桌面安装包只在 macOS 或 Windows 上构建")
     app_version = version()
