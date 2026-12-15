@@ -3,6 +3,7 @@
 const { app, BrowserWindow, Menu, dialog, ipcMain, net, powerSaveBlocker, protocol, session, shell } = require('electron')
 const { sendFitFile } = require('./velotrace-upload')
 const { createVeloTraceBridge } = require('./velotrace-bridge')
+const crypto = require('node:crypto')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -16,11 +17,15 @@ const {
   getVeloTraceInstancePath,
   openVeloTraceWithFallback,
   parseVeloTraceInstance,
+  pickInstallerAsset,
+  pickLatestRelease,
   sanitizeDeepLink,
 } = require('./helpers')
+const { L, getLang, setLang } = require('./lang')
 
 const isMac = process.platform === 'darwin'
-const isZh = () => String(app.getLocale() || '').toLowerCase().startsWith('zh')
+// Shell language: the system locale until the web app reports its own choice (desktop:ui-lang).
+const isZh = () => getLang() === 'zh'
 // Permissions the web app needs: screen wake lock during a ride and clipboard write for AI/workout copy.
 // Everything else is denied. Web Bluetooth uses select-bluetooth-device below.
 const ALLOWED_PERMISSIONS = new Set(['screen-wake-lock', 'clipboard-sanitized-write'])
@@ -119,15 +124,15 @@ async function detectVeloTrace() {
 
 async function uploadFitToVeloTrace(filename, rawBytes, retryOf) {
   if (typeof filename !== 'string' || !filename.toLowerCase().endsWith('.fit')) {
-    return { ok: false, error: '仅支持上传 .fit 活动文件' }
+    return { ok: false, error: L('仅支持上传 .fit 活动文件', 'Only .fit activity files can be uploaded') }
   }
   const bytes = rawBytes instanceof Uint8Array ? rawBytes : Uint8Array.from(rawBytes || [])
   if (!bytes.byteLength || bytes.byteLength > MAX_UPLOAD_BYTES) {
-    return { ok: false, error: 'FIT 文件大小超出允许范围' }
+    return { ok: false, error: L('FIT 文件大小超出允许范围', 'The FIT file size is out of range') }
   }
   const status = await detectVeloTrace()
   if (!status.running || !status.url) {
-    return { ok: false, error: '未检测到运行中的本机 VeloTrace' }
+    return { ok: false, error: L('未检测到运行中的本机 VeloTrace', 'VeloTrace is not running on this computer') }
   }
 
   // Step 1: 在本机桌面版 VeloTrace（DESKTOP_MODE）下通过 local-sign-in 获取短期访问令牌
@@ -143,19 +148,19 @@ async function uploadFitToVeloTrace(filename, rawBytes, retryOf) {
       signal: authAc.signal,
     })
     if (authResp.status === 404) {
-      return { ok: false, error: '当前本机 VeloTrace 未开启桌面免登录模式，请先导出 FIT 后在 VeloTrace 网页中手动导入' }
+      return { ok: false, error: L('当前本机 VeloTrace 未开启桌面免登录模式，请先导出 FIT 后在 VeloTrace 网页中手动导入', 'Local sign-in is not enabled in this VeloTrace. Export the FIT and import it in VeloTrace manually') }
     }
     if (!authResp.ok) {
-      return { ok: false, error: `本机 VeloTrace 本地鉴权失败（HTTP ${authResp.status}），可导出 FIT 手动导入` }
+      return { ok: false, error: L(`本机 VeloTrace 本地鉴权失败（HTTP ${authResp.status}），可导出 FIT 手动导入`, `VeloTrace local sign-in failed (HTTP ${authResp.status}). You can export the FIT and import it manually`) }
     }
     const authData = await authResp.json().catch(() => null)
     if (authData?.next_step === 'tokens' && typeof authData.access_token === 'string' && authData.access_token) {
       accessToken = authData.access_token
     } else {
-      return { ok: false, error: '请先在 VeloTrace 中完成账号初始化或登录后再同步，也可导出 FIT 手动导入' }
+      return { ok: false, error: L('请先在 VeloTrace 中完成账号初始化或登录后再同步，也可导出 FIT 手动导入', 'Finish account setup or sign in to VeloTrace before syncing, or export the FIT and import it manually') }
     }
   } catch (err) {
-    return { ok: false, error: `连接 VeloTrace 鉴权失败：${err.message}` }
+    return { ok: false, error: L(`连接 VeloTrace 鉴权失败：${err.message}`, `Could not sign in to VeloTrace: ${err.message}`) }
   } finally {
     clearTimeout(authTimer)
   }
@@ -169,6 +174,83 @@ async function uploadFitToVeloTrace(filename, rawBytes, retryOf) {
     return { ...result, activityId, url: status.url }
   }
   return result
+}
+
+// ---------- Update download ----------
+// Saves the installer for this platform to the Downloads folder and opens it (the .dmg mounts, the Windows setup
+// starts). Nothing is replaced in place: builds are ad-hoc signed, which the platform auto-updaters refuse.
+let installerDownload = null
+async function downloadInstaller(asset, releaseUrl) {
+  const zh = isZh()
+  const show = (opts) => (win && !win.isDestroyed() ? dialog.showMessageBox(win, opts) : dialog.showMessageBox(opts))
+  if (installerDownload) return installerDownload
+  const target = path.join(app.getPath('downloads'), asset.name)
+  const partial = `${target}.part`
+  const setProgress = (v) => { if (win && !win.isDestroyed()) win.setProgressBar(v) }
+  installerDownload = (async () => {
+    const ac = new AbortController()
+    let idle = setTimeout(() => ac.abort(), 30000)
+    let out = null
+    try {
+      const resp = await net.fetch(asset.url, { headers: { 'User-Agent': `VeloRealm/${app.getVersion()}` }, signal: ac.signal })
+      if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status}`)
+      out = fs.createWriteStream(partial)
+      const hash = crypto.createHash('sha256')
+      let received = 0
+      setProgress(0)
+      for await (const chunk of resp.body) {
+        clearTimeout(idle)
+        idle = setTimeout(() => ac.abort(), 30000)
+        received += chunk.byteLength
+        if (received > asset.size) throw new Error('size mismatch')
+        hash.update(chunk)
+        if (!out.write(chunk)) await new Promise((resolve) => out.once('drain', resolve))
+        setProgress(received / asset.size)
+      }
+      await new Promise((resolve, reject) => out.end((err) => (err ? reject(err) : resolve())))
+      out = null
+      if (received !== asset.size) throw new Error('size mismatch')
+      if (asset.sha256 && hash.digest('hex') !== asset.sha256) throw new Error('checksum mismatch')
+      await fs.promises.rename(partial, target)
+      setProgress(-1)
+      const { response } = await show({
+        type: 'info',
+        title: zh ? '下载完成' : 'Download Complete',
+        message: zh ? `已保存到“下载”文件夹：${asset.name}` : `Saved to Downloads: ${asset.name}`,
+        detail: isMac
+          ? (zh ? '打开后把 VeloRealm 拖入“应用程序”替换旧版本；替换前请先退出 VeloRealm。' : 'Open it and drag VeloRealm into Applications to replace the old version. Quit VeloRealm before replacing.')
+          : (zh ? '安装程序启动后请先退出 VeloRealm，再继续安装。' : 'Quit VeloRealm once the installer starts, then continue the setup.'),
+        buttons: zh ? ['立即打开', '在文件夹中显示', '稍后'] : ['Open Now', 'Show in Folder', 'Later'],
+        defaultId: 0,
+        cancelId: 2,
+      })
+      if (response === 0) {
+        const failure = await shell.openPath(target)
+        if (failure) shell.showItemInFolder(target)
+      } else if (response === 1) shell.showItemInFolder(target)
+    } catch (err) {
+      setProgress(-1)
+      if (out) out.destroy()
+      await fs.promises.rm(partial, { force: true }).catch(() => {})
+      console.error(`Installer download failed: ${err?.message || err}`)
+      const { response } = await show({
+        type: 'warning',
+        title: zh ? '下载失败' : 'Download Failed',
+        message: zh ? '安装包没有下载完成' : 'The installer was not downloaded',
+        detail: err?.name === 'AbortError'
+          ? (zh ? '连接中断或超时。可以稍后重试，或到发布页手动下载。' : 'The connection stalled. Try again later or download it from the release page.')
+          : (zh ? `原因：${err?.message || err}。未完成的文件已删除。` : `Reason: ${err?.message || err}. The partial file was removed.`),
+        buttons: releaseUrl ? (zh ? ['打开发布页', '关闭'] : ['Open Release Page', 'Close']) : [zh ? '关闭' : 'Close'],
+        defaultId: 0,
+        cancelId: releaseUrl ? 1 : 0,
+      })
+      if (releaseUrl && response === 0) shell.openExternal(releaseUrl)
+    } finally {
+      clearTimeout(idle)
+      installerDownload = null
+    }
+  })()
+  return installerDownload
 }
 
 // ---------- Update check ----------
@@ -188,31 +270,41 @@ async function checkForUpdates(manual) {
       },
       signal: ac.signal,
     })
-    if (resp.status === 404) {
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+    const release = pickLatestRelease(await resp.json())
+    if (!release) {
       if (!manual) return
       await show({
         type: 'info',
         title: zh ? '检查更新' : 'Check for Updates',
         message: zh ? `当前版本 v${current}` : `Current version v${current}`,
-        detail: zh ? 'GitHub 仓库暂未发布正式 Release。' : 'No published GitHub release is available yet.',
+        detail: zh ? 'GitHub 仓库暂未发布任何版本。' : 'No GitHub release has been published yet.',
       })
       return
     }
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
-    const data = await resp.json()
-    const latest = String(data.tag_name || '').trim()
-    const releaseUrl = typeof data.html_url === 'string' && data.html_url.startsWith('https://') ? data.html_url : null
-    if (latest && compareVersions(latest, current) > 0) {
+    const latest = release.tag
+    if (compareVersions(latest, current) > 0) {
+      const asset = pickInstallerAsset(release.assets)
+      const buttons = []
+      if (asset) buttons.push(zh ? '下载安装包' : 'Download Installer')
+      if (release.htmlUrl) buttons.push(zh ? '打开发布页' : 'Open Release Page')
+      buttons.push(zh ? '稍后再说' : 'Later')
       const { response } = await show({
         type: 'info',
         title: zh ? '发现新版本' : 'Update Available',
         message: zh ? `VeloRealm ${latest} 已发布（当前 v${current}）` : `VeloRealm ${latest} is available (current v${current})`,
-        detail: zh ? '点击“前往下载”在浏览器中打开发布页。' : 'Open the GitHub release page to download the update.',
-        buttons: zh ? ['前往下载', '稍后再说'] : ['Open Download Page', 'Later'],
+        detail: asset
+          ? (zh
+            ? `可直接下载 ${asset.name}（${(asset.size / 1048576).toFixed(0)} MB）到“下载”文件夹，下载完成后自动打开。骑行记录与设置保存在数据目录，更新不会清除。`
+            : `Download ${asset.name} (${(asset.size / 1048576).toFixed(0)} MB) to your Downloads folder; it opens when the download finishes. Rides and settings live in the data folder and are kept.`)
+          : (zh ? '这个版本没有适用于当前系统的安装包，请到发布页查看。' : 'This release has no installer for this system. See the release page.'),
+        buttons,
         defaultId: 0,
-        cancelId: 1,
+        cancelId: buttons.length - 1,
       })
-      if (response === 0 && releaseUrl) shell.openExternal(releaseUrl)
+      const choice = buttons[response]
+      if (asset && response === 0) await downloadInstaller(asset, release.htmlUrl)
+      else if (release.htmlUrl && choice === (zh ? '打开发布页' : 'Open Release Page')) shell.openExternal(release.htmlUrl)
     } else if (manual) {
       await show({
         type: 'info',
@@ -355,6 +447,15 @@ ipcMain.handle('desktop:power-save', (event, active) => {
   return powerBlockerId !== null
 })
 
+// The web app reports its interface language (it can differ from the system locale); menus follow it.
+ipcMain.on('desktop:ui-lang', (event, lang) => {
+  if (!win || event.sender !== win.webContents) return
+  const next = lang === 'en' ? 'en' : 'zh'
+  if (next === getLang()) return
+  setLang(next)
+  buildMenu()
+})
+
 ipcMain.on('desktop:ride-active', (event, active, saving) => {
   if (!win || event.sender !== win.webContents) return
   rideActive = !!active
@@ -372,22 +473,22 @@ ipcMain.handle('desktop:velotrace-status', (event) => {
 })
 
 ipcMain.handle('desktop:velotrace-upload', (event, payload) => {
-  if (!win || event.sender !== win.webContents) return { ok: false, error: '未授权请求' }
+  if (!win || event.sender !== win.webContents) return { ok: false, error: L('未授权请求', 'Unauthorized request') }
   return uploadFitToVeloTrace(payload?.filename, payload?.bytes, payload?.retryOf)
 })
 
 ipcMain.handle('desktop:velotrace-athlete', (event) => {
-  if (!win || event.sender !== win.webContents) return { ok: false, error: '未授权请求' }
+  if (!win || event.sender !== win.webContents) return { ok: false, error: L('未授权请求', 'Unauthorized request') }
   return veloTraceBridge.getVeloTraceAthleteSummary()
 })
 
 ipcMain.handle('desktop:velotrace-activities', (event, limit = 30) => {
-  if (!win || event.sender !== win.webContents) return { ok: false, error: '未授权请求' }
+  if (!win || event.sender !== win.webContents) return { ok: false, error: L('未授权请求', 'Unauthorized request') }
   return veloTraceBridge.listVeloTraceActivities(limit)
 })
 
 ipcMain.handle('desktop:velotrace-ride-package', (event, activityId) => {
-  if (!win || event.sender !== win.webContents) return { ok: false, error: '未授权请求' }
+  if (!win || event.sender !== win.webContents) return { ok: false, error: L('未授权请求', 'Unauthorized request') }
   return veloTraceBridge.fetchVeloTraceRidePackage(activityId)
 })
 
@@ -406,17 +507,17 @@ function handlePairing(details, callback) {
   const show = (options) => (win ? dialog.showMessageBox(win, options) : dialog.showMessageBox(options))
   const name = details.deviceName || details.deviceId
   if (details.pairingKind !== 'confirm' && details.pairingKind !== 'confirmPin') {
-    show({ type: 'warning', message: `${name} 需要输入 PIN 码配对`, detail: '暂不支持这类设备。' })
+    show({ type: 'warning', message: L(`${name} 需要输入 PIN 码配对`, `${name} needs a PIN to pair`), detail: L('暂不支持这类设备。', 'Devices like this are not supported yet.') })
     callback({ confirmed: false })
     return
   }
   show({
     type: 'question',
-    buttons: ['配对', '取消'],
+    buttons: [L('配对', 'Pair'), L('取消', 'Cancel')],
     defaultId: 0,
     cancelId: 1,
-    message: `与 ${name} 配对？`,
-    detail: details.pairingKind === 'confirmPin' ? `请确认设备上显示的 PIN 码为 ${details.pin}。` : undefined,
+    message: L(`与 ${name} 配对？`, `Pair with ${name}?`),
+    detail: details.pairingKind === 'confirmPin' ? L(`请确认设备上显示的 PIN 码为 ${details.pin}。`, `Check that the device shows the PIN ${details.pin}.`) : undefined,
   }).then(({ response }) => callback({ confirmed: response === 0 }))
 }
 
@@ -643,6 +744,7 @@ if (!app.requestSingleInstanceLock()) {
     if (typeof session.defaultSession.setBluetoothPairingHandler === 'function') {
       session.defaultSession.setBluetoothPairingHandler(handlePairing)
     }
+    setLang(String(app.getLocale() || '').toLowerCase().startsWith('zh') ? 'zh' : 'en')
     buildMenu()
     createWindow()
     // Unpacked dev runs carry no real version. Wait for the window so the dialog attaches to it.

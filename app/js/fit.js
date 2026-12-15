@@ -3,6 +3,7 @@
 // 字段编号与缩放按 FIT SDK Profile（已用 fitdecode 0.11 的 profile 核对）；sub_sport=virtual_activity，Strava 识别为虚拟骑行。
 // session 写入 NP / TSS / IF / 阈值功率，导入方（如 VeloTrace）可直接采用，不必自己补算。
 import { rideStats, normalizedPower } from './stats.js';
+import { t } from './i18n.js';
 
 const FIT_EPOCH_S = 631065600; // 1989-12-31T00:00:00Z
 const SEMI = 2 ** 31 / 180;
@@ -86,7 +87,7 @@ class Writer {
     const [global, fields] = MSG[name];
     if (!this.local.has(name)) {
       const id = this.local.size;
-      if (id > 15) throw new Error('本地消息编号用尽');
+      if (id > 15) throw new Error(t`本地消息编号用尽`);
       this.local.set(name, id);
       this.u8(0x40 | id); this.u8(0); this.u8(0); // 定义头、保留、小端
       this.u8(global & 0xff); this.u8(global >> 8); this.u8(fields.length);
@@ -146,7 +147,7 @@ function lapGroups(s, byStep, byManualLap) {
  */
 export function rideToFit(ride, { ftp = null, workout = null, utcOffsetMinutes = ride.utcOffsetMinutes } = {}) {
   const s = ride.samples;
-  if (!s.length) throw new Error('没有记录点');
+  if (!s.length) throw new Error(t`没有记录点`);
   const t0 = Math.floor((ride.startWall ?? new Date()).getTime() / 1000) - FIT_EPOCH_S;
   const ts = (t) => t0 + Math.round(t);
   const semi = (deg) => (deg == null ? null : deg * SEMI);
@@ -171,7 +172,7 @@ export function rideToFit(ride, { ftp = null, workout = null, utcOffsetMinutes =
     w.message('workout', { sport: 2, sub_sport: 58, num_valid_steps: steps.length, wkt_name: workout.name });
     steps.forEach((st, i) => {
       const free = st.kind === 'free' || !st.watts;
-      const range = free ? '自由骑' : st.watts[0] === st.watts[1] ? `${st.watts[0]} W` : `${st.watts[0]}–${st.watts[1]} W`;
+      const range = free ? t`自由骑` : st.watts[0] === st.watts[1] ? `${st.watts[0]} W` : `${st.watts[0]}–${st.watts[1]} W`;
       w.message('workout_step', {
         message_index: i, wkt_step_name: st.label, duration_type: 0, duration_value: st.dur * 1000,
         target_type: free ? 2 : 4, target_value: 0,

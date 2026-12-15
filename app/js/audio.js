@@ -1,5 +1,8 @@
-// 训练提示音（纯 Web Audio API 合成，零外部音频资源）与可选中文语音播报（Web Speech API）。
+// 训练提示音（纯 Web Audio API 合成，零外部音频资源）与可选语音播报（Web Speech API，语言跟随界面）。
 // 支持 0%–100% 音量调节与可开关语音播报（下一步目标瓦数/时长、进入爬坡/剩余距离提示）。
+import { t, localeTag } from './i18n.js';
+import { isImperial, distVal, eleVal } from './units.js';
+
 let ctx = null;
 let volume = 0.7; // 0..1，默认 70%（可听度清晰且不刺耳）
 let voiceEnabled = false;
@@ -53,7 +56,7 @@ export function speak(text, { force = false, minGapMs = 1500 } = {}) {
   try {
     if (force) window.speechSynthesis.cancel();
     const u = new window.SpeechSynthesisUtterance(String(text));
-    u.lang = 'zh-CN';
+    u.lang = localeTag();
     u.rate = 1.05;
     u.volume = Math.max(0.05, Math.min(1, volume));
     window.speechSynthesis.speak(u);
@@ -64,48 +67,69 @@ export function speak(text, { force = false, minGapMs = 1500 } = {}) {
   }
 }
 
+// 以下语音文案每种情况都是一条完整词条（不拼接半句），英文才能按自己的语序说；
+// 数值为 1 时单独成条，只为英文单复数，中文输出不变。
 function fmtSpokenDuration(sec) {
   const s = Math.max(0, Math.round(Number(sec) || 0));
   const m = Math.floor(s / 60);
   const r = s % 60;
-  if (m > 0 && r > 0) return `${m} 分 ${r} 秒`;
-  if (m > 0) return `${m} 分钟`;
-  return `${r} 秒`;
+  if (m > 0 && r > 0) return `${m === 1 ? t`1 分` : t`${m} 分`} ${r === 1 ? t`1 秒` : t`${r} 秒`}`;
+  if (m > 0) return m === 1 ? t`1 分钟` : t`${m} 分钟`;
+  return r === 1 ? t`1 秒` : t`${r} 秒`;
+}
+
+/** 英制下语音里的距离：够 0.2 英里说英里，否则说英尺 */
+function spokenImperial(meters) {
+  const mi = distVal(meters);
+  return mi >= 0.2 ? { miles: mi.toFixed(1) } : { feet: String(Math.round(eleVal(meters))) };
 }
 
 /** 构造课表换步语音播报文本 */
 export function formatStepSpeech(step, watts, nextStep = null, nextWatts = null) {
   if (!step) return '';
-  const target = watts == null ? '自由骑' : `目标 ${Math.round(watts)} 瓦`;
+  const label = step.label || t`下一段`;
   const dur = fmtSpokenDuration(step.dur);
-  let msg = `进入${step.label || '下一段'}，${target}，持续 ${dur}`;
-  if (nextStep) {
-    const nt = nextWatts == null ? '自由骑' : Array.isArray(nextWatts)
-      ? (nextWatts[0] === nextWatts[1] ? `${nextWatts[0]} 瓦` : `${nextWatts[0]} 到 ${nextWatts[1]} 瓦`)
-      : `${Math.round(nextWatts)} 瓦`;
-    msg += `。随后${nextStep.label || '下一段'} ${nt}`;
-  }
-  return msg;
+  const msg = watts == null
+    ? t`进入${label}，自由骑，持续 ${dur}`
+    : t`进入${label}，目标 ${Math.round(watts)} 瓦，持续 ${dur}`;
+  if (!nextStep) return msg;
+  const nextLabel = nextStep.label || t`下一段`;
+  let next;
+  if (nextWatts == null) next = t`随后${nextLabel} 自由骑`;
+  else if (!Array.isArray(nextWatts)) next = t`随后${nextLabel} ${Math.round(nextWatts)} 瓦`;
+  else if (nextWatts[0] === nextWatts[1]) next = t`随后${nextLabel} ${nextWatts[0]} 瓦`;
+  else next = t`随后${nextLabel} ${nextWatts[0]} 到 ${nextWatts[1]} 瓦`;
+  return t`${msg}。${next}`;
 }
 
 /** 构造爬坡提示语音文本 */
 export function formatClimbSpeech(gradePct, remainKm = null) {
-  const g = Math.round((Number(gradePct) || 0) * 10) / 10;
-  let msg = `进入爬坡，当前坡度百分之 ${g.toFixed(1)}`;
-  if (Number.isFinite(remainKm) && remainKm > 0) {
-    msg += remainKm >= 1 ? `，距离终点 ${remainKm.toFixed(1)} 公里` : `，距离终点 ${Math.round(remainKm * 1000)} 米`;
+  const g = (Math.round((Number(gradePct) || 0) * 10) / 10).toFixed(1);
+  if (!(Number.isFinite(remainKm) && remainKm > 0)) return t`进入爬坡，当前坡度百分之 ${g}`;
+  if (isImperial()) {
+    const d = spokenImperial(remainKm * 1000);
+    return d.miles != null
+      ? t`进入爬坡，当前坡度百分之 ${g}，距离终点 ${d.miles} 英里`
+      : t`进入爬坡，当前坡度百分之 ${g}，距离终点 ${d.feet} 英尺`;
   }
-  return msg;
+  return remainKm >= 1
+    ? t`进入爬坡，当前坡度百分之 ${g}，距离终点 ${remainKm.toFixed(1)} 公里`
+    : t`进入爬坡，当前坡度百分之 ${g}，距离终点 ${Math.round(remainKm * 1000)} 米`;
 }
 
 /** 构造剩余距离里程碑语音文本 */
 export function formatRemainSpeech(remainM) {
   const m = Math.max(0, Math.round(Number(remainM) || 0));
+  if (isImperial()) {
+    const d = spokenImperial(m);
+    return d.miles != null ? t`距离终点还剩 ${d.miles} 英里` : t`距离终点还剩 ${d.feet} 英尺`;
+  }
   if (m >= 1000) {
     const km = m / 1000;
-    return `距离终点还剩 ${Number.isInteger(km) ? km : km.toFixed(1)} 公里`;
+    if (km === 1) return t`距离终点还剩 1 公里`;
+    return t`距离终点还剩 ${Number.isInteger(km) ? km : km.toFixed(1)} 公里`;
   }
-  return `距离终点还剩 ${m} 米`;
+  return t`距离终点还剩 ${m} 米`;
 }
 
 function tone(freq, startOffset, dur, gainPeak = 0.16, type = 'sine') {

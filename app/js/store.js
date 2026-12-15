@@ -4,6 +4,8 @@
 //   routes — 用户导入的路线（GPX 生成）
 //   workouts — 用户课表（自建、导入）
 //   plans  — 训练计划（某天安排某个课表），按日期建索引
+import { t } from './i18n.js';
+
 const DB = 'velorealm', VERSION = 3, KEY = 'currentRide';
 
 let dbp = null;
@@ -27,11 +29,11 @@ function db() {
 async function tx(store, mode, fn) {
   const d = await db();
   return new Promise((resolve, reject) => {
-    const t = d.transaction(store, mode);
-    const req = fn(t.objectStore(store));
-    t.oncomplete = () => resolve(req?.result);
-    t.onerror = () => reject(t.error || req?.error || new Error('本地存储操作失败'));
-    t.onabort = () => reject(t.error || new Error('本地存储事务已中止'));
+    const txn = d.transaction(store, mode);
+    const req = fn(txn.objectStore(store));
+    txn.oncomplete = () => resolve(req?.result);
+    txn.onerror = () => reject(txn.error || req?.error || new Error(t`本地存储操作失败`));
+    txn.onabort = () => reject(txn.error || new Error(t`本地存储事务已中止`));
   });
 }
 
@@ -58,16 +60,16 @@ export const getHistory = (id) => tx('rides', 'readonly', (s) => s.get(id));
 // IndexedDB serializes the identity checks and writes across all tabs of this origin.
 async function changeRide(change) {
   const database = await db();
-  const t = database.transaction(['rides', 'kv'], 'readwrite');
+  const txn = database.transaction(['rides', 'kv'], 'readwrite');
   const done = new Promise((resolve, reject) => {
-    t.oncomplete = resolve;
-    t.onabort = () => reject(t.error || new Error('骑行存储事务已中止'));
+    txn.oncomplete = resolve;
+    txn.onabort = () => reject(txn.error || new Error(t`骑行存储事务已中止`));
   });
   let result;
   try {
-    result = await change(t.objectStore('rides'), t.objectStore('kv'));
+    result = await change(txn.objectStore('rides'), txn.objectStore('kv'));
   } catch (error) {
-    try { t.abort(); } catch { /* Already aborted. */ }
+    try { txn.abort(); } catch { /* Already aborted. */ }
     await done.catch(() => {});
     throw error;
   }
@@ -280,11 +282,11 @@ function sanitizeSettings(raw) {
 
 /** 校验并清洗整库备份（纯函数，便于预览与单元测试；过滤畸形条目，防止损坏启动流程） */
 export function validateBackup(data) {
-  if (!isPlainObj(data) || data.schema !== 'velorealm.backup/1') throw new Error('不是有效的 VeloRealm 备份文件');
+  if (!isPlainObj(data) || data.schema !== 'velorealm.backup/1') throw new Error(t`不是有效的 VeloRealm 备份文件`);
   const filterList = (key, check) => {
     const val = data[key];
     if (val == null) return { valid: [], skipped: 0 };
-    if (!Array.isArray(val)) throw new Error(`备份字段 ${key} 格式无效（应为数组）`);
+    if (!Array.isArray(val)) throw new Error(t`备份字段 ${key} 格式无效（应为数组）`);
     const valid = [];
     let skipped = 0;
     for (const item of val) {
@@ -297,7 +299,7 @@ export function validateBackup(data) {
   const routes = filterList('routes', isValidRouteItem);
   const workouts = filterList('workouts', isValidWorkoutItem);
   const plans = filterList('plans', isValidPlanItem);
-  if (data.settings != null && !isPlainObj(data.settings)) throw new Error('备份字段 settings 格式无效');
+  if (data.settings != null && !isPlainObj(data.settings)) throw new Error(t`备份字段 settings 格式无效`);
   const settings = sanitizeSettings(data.settings);
   return {
     rides: rides.valid,

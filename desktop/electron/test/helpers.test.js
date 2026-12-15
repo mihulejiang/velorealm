@@ -227,3 +227,52 @@ test('getVeloTraceInstancePath respects VELO_REGISTRY_DIR and platform defaults 
     '/home/rider/.local/share/Velo/instances/velotrace.json',
   )
 })
+
+test('update check picks the newest published release, pre-releases included, and ignores drafts', () => {
+  const { pickLatestRelease } = require('../helpers')
+  const page = 'https://github.com/mihulejiang/velorealm/releases/tag/'
+  const list = [
+    { tag_name: 'v0.1.0', prerelease: true, html_url: `${page}v0.1.0`, assets: [] },
+    { tag_name: 'v1.1.0', draft: true, html_url: `${page}v1.1.0`, assets: [] },
+    { tag_name: 'v1.0.0', prerelease: true, html_url: `${page}v1.0.0`, assets: [{ name: 'a' }] },
+    { tag_name: 'nightly', html_url: `${page}nightly`, assets: [] },
+  ]
+  assert.deepEqual(pickLatestRelease(list), { tag: 'v1.0.0', htmlUrl: `${page}v1.0.0`, assets: [{ name: 'a' }] })
+  assert.equal(pickLatestRelease([{ tag_name: 'v2.0.0', html_url: 'https://evil.example/x', assets: [] }]).htmlUrl, null)
+  assert.equal(pickLatestRelease([]), null)
+  assert.equal(pickLatestRelease({ message: 'Not Found' }), null)
+})
+
+test('installer asset must match the platform and come from this repository release downloads', () => {
+  const { pickInstallerAsset } = require('../helpers')
+  const base = 'https://github.com/mihulejiang/velorealm/releases/download/v1.0.0/'
+  const dmg = { name: 'VeloRealm-1.0.0-macos-arm64.dmg', browser_download_url: `${base}VeloRealm-1.0.0-macos-arm64.dmg`, size: 130000000, digest: `sha256:${'a'.repeat(64)}` }
+  const exe = { name: 'VeloRealm-1.0.0-windows-x64-setup.exe', browser_download_url: `${base}VeloRealm-1.0.0-windows-x64-setup.exe`, size: 90000000 }
+  assert.deepEqual(pickInstallerAsset([exe, dmg], 'darwin', 'arm64'), { name: dmg.name, url: dmg.browser_download_url, size: dmg.size, sha256: 'a'.repeat(64) })
+  assert.deepEqual(pickInstallerAsset([dmg, exe], 'win32', 'x64'), { name: exe.name, url: exe.browser_download_url, size: exe.size, sha256: null })
+  assert.equal(pickInstallerAsset([dmg, exe], 'darwin', 'x64'), null)
+  assert.equal(pickInstallerAsset([dmg, exe], 'linux', 'x64'), null)
+  assert.equal(pickInstallerAsset([{ ...dmg, browser_download_url: `https://evil.example/${dmg.name}` }], 'darwin', 'arm64'), null)
+  assert.equal(pickInstallerAsset([{ ...dmg, name: '../VeloRealm-1.0.0-macos-arm64.dmg' }], 'darwin', 'arm64'), null)
+  assert.equal(pickInstallerAsset([{ ...dmg, size: 0 }], 'darwin', 'arm64'), null)
+  assert.equal(pickInstallerAsset([{ ...dmg, size: 700 * 1024 * 1024 }], 'darwin', 'arm64'), null)
+})
+
+test('shell wording follows the shell language and defaults to Chinese', () => {
+  const { setLang, getLang, L } = require('../lang')
+  const { getBluetoothChooserMeta } = require('../helpers')
+  assert.equal(getLang(), 'zh')
+  try {
+    setLang('en')
+    assert.equal(L('取消', 'Cancel'), 'Cancel')
+    const meta = getBluetoothChooserMeta('ftms')
+    assert.equal(meta.title, 'Choose a Trainer')
+    assert.equal(meta.labels.connect, 'Connect')
+    assert.match(meta.labels.found, /\{n\}/)
+    assert.equal(setLang('fr'), 'zh')
+  } finally {
+    setLang('zh')
+  }
+  assert.equal(getBluetoothChooserMeta('ftms').title, '选择骑行台')
+  assert.equal(getBluetoothChooserMeta('hr').labels.unnamed, '未命名设备')
+})

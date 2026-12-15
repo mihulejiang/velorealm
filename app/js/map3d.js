@@ -3,6 +3,7 @@
 // 以及逐帧平滑的第一人称 / 跟随 / 俯视 / 自由镜头。
 import * as maplibregl from '../vendor/maplibre/maplibre-gl.mjs';
 import { defaultTileCache, fromVeloTileUrl, toVeloTileUrl, TERRARIUM_URL_TEMPLATE } from './tile-cache.js';
+import { t } from './i18n.js';
 
 maplibregl.setWorkerUrl(new URL('../vendor/maplibre/maplibre-gl-worker.mjs', import.meta.url).href);
 
@@ -12,7 +13,7 @@ function ensureVeloTileProtocol() {
   protocolRegistered = true;
   maplibregl.addProtocol('velotile', async (params, abortController) => {
     const realUrl = fromVeloTileUrl(params.url);
-    if (!realUrl) throw new Error(`拒绝访问非白名单瓦片源：${params.url}`);
+    if (!realUrl) throw new Error(t`拒绝访问非白名单瓦片源：${params.url}`);
     const res = await defaultTileCache.fetchAndCacheTile(realUrl, {
       signal: abortController?.signal || null,
     });
@@ -23,9 +24,9 @@ ensureVeloTileProtocol();
 
 const TERRARIUM = [TERRARIUM_URL_TEMPLATE];
 export const BASEMAPS = {
-  satellite: { label: '卫星', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'], attribution: '© Esri, Maxar, Earthstar Geographics', maxzoom: 18, bg: '#161b22' },
-  topo: { label: '地形', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}'], attribution: '© Esri, HERE, Garmin, OpenStreetMap contributors', maxzoom: 18, bg: '#ebe8e0' },
-  dark: { label: '暗色', tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'], attribution: '© Esri, HERE, Garmin, OpenStreetMap contributors', maxzoom: 16, bg: '#222326' },
+  satellite: { label: t`卫星`, tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}'], attribution: '© Esri, Maxar, Earthstar Geographics', maxzoom: 18, bg: '#161b22' },
+  topo: { label: t`地形`, tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}'], attribution: '© Esri, HERE, Garmin, OpenStreetMap contributors', maxzoom: 18, bg: '#ebe8e0' },
+  dark: { label: t`暗色`, tiles: ['https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}'], attribution: '© Esri, HERE, Garmin, OpenStreetMap contributors', maxzoom: 16, bg: '#222326' },
 };
 
 /** 坡度配色，与 VeloTrace gradeColor 一致的经典爬坡色阶 */
@@ -72,10 +73,10 @@ function bearing(lon1, lat1, lon2, lat2) {
 const angleDelta = (from, to) => ((to - from + 540) % 360) - 180;
 
 export const CAMERA_MODES = {
-  'first-person': { label: '第一人称', pitch: 74, zoom: 17.6, lookAheadM: 180, centerLeadM: 28, bearingTau: 0.55 },
-  chase: { label: '跟随', pitch: 62, zoom: 16.3, lookAheadM: 120, centerLeadM: 0, bearingTau: 0.9 },
-  overhead: { label: '俯视', pitch: 0, zoom: 15.2 },
-  free: { label: '自由' },
+  'first-person': { label: t`第一人称`, pitch: 74, zoom: 17.6, lookAheadM: 180, centerLeadM: 28, bearingTau: 0.55 },
+  chase: { label: t`跟随`, pitch: 62, zoom: 16.3, lookAheadM: 120, centerLeadM: 0, bearingTau: 0.9 },
+  overhead: { label: t`俯视`, pitch: 0, zoom: 15.2 },
+  free: { label: t`自由` },
 };
 
 export class RideMap extends EventTarget {
@@ -144,7 +145,7 @@ export class RideMap extends EventTarget {
     this.riderBearing = 0;
     const gel = document.createElement('div');
     gel.className = 'ghost-marker';
-    gel.title = '幽灵骑手：个人最好';
+    gel.title = t`幽灵骑手：个人最好`;
     this.ghostMarker = new maplibregl.Marker({ element: gel, pitchAlignment: 'map', rotationAlignment: 'map' });
     this.ghostShown = false;
   }
@@ -169,7 +170,7 @@ export class RideMap extends EventTarget {
 
   setBasemap(id) {
     this.opts.basemap = id;
-    this.dispatchEvent(new CustomEvent('loading', { detail: { loading: true, text: `正在加载${BASEMAPS[id]?.label || ''}底图…` } }));
+    this.dispatchEvent(new CustomEvent('loading', { detail: { loading: true, text: BASEMAPS[id]?.label ? t`正在加载${BASEMAPS[id].label}底图…` : t`正在加载底图…` } }));
     clearTimeout(this._loadFallback);
     this._loadFallback = setTimeout(() => this.dispatchEvent(new CustomEvent('loading', { detail: { loading: false } })), 4000);
     this.map.setStyle(buildStyle(id, this.opts.terrain, this.opts.exaggeration));

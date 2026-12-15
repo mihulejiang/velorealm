@@ -1,5 +1,6 @@
 // 骑行状态：路线定位、物理推进、骑行台坡度、分段计时、1 Hz 记录与 TCX 导出。
 import { step, DEFAULTS } from './physics.js';
+import { t } from './i18n.js';
 
 export const TRAINER_GRADE_MIN = -10;
 export const TRAINER_GRADE_MAX = 20;
@@ -88,11 +89,11 @@ export function repeatRouteJson(json, n) {
   const segments = [];
   for (let k = 0; k < n; k++) {
     for (const s of segs) {
-      segments.push({ ...s, id: `${s.id}${k + 1}`, name: whole ? `第 ${k + 1} 圈` : `第 ${k + 1} 圈 · ${s.name}`,
+      segments.push({ ...s, id: `${s.id}${k + 1}`, name: whole ? t`第 ${k + 1} 圈` : t`第 ${k + 1} 圈 · ${s.name}`,
         start_m: s.start_m + k * L, end_m: s.end_m + k * L });
     }
   }
-  return { ...json, id: `${json.id}@${n}`, base_id: json.id, laps: n, name: `${json.name} ×${n} 圈`,
+  return { ...json, id: `${json.id}@${n}`, base_id: json.id, laps: n, name: t`${json.name} ×${n} 圈`,
     points: { ...json.points, data: out }, segments };
 }
 
@@ -107,13 +108,13 @@ export function trainerGrade(realGrade, difficulty, descent = 1) {
 
 /** 功率区间（Coggan 7 区，按 FTP 百分比） */
 export const POWER_ZONES = [
-  { z: 1, name: '恢复', max: 0.55, color: '#9ca3af' },
-  { z: 2, name: '耐力', max: 0.75, color: '#378add' },
-  { z: 3, name: '节奏', max: 0.90, color: '#22c55e' },
-  { z: 4, name: '阈值', max: 1.05, color: '#eab308' },
-  { z: 5, name: '最大摄氧', max: 1.20, color: '#f97316' },
-  { z: 6, name: '无氧', max: 1.50, color: '#ef4444' },
-  { z: 7, name: '神经肌肉', max: Infinity, color: '#a855f7' },
+  { z: 1, name: t`恢复`, max: 0.55, color: '#9ca3af' },
+  { z: 2, name: t`耐力`, max: 0.75, color: '#378add' },
+  { z: 3, name: t`节奏`, max: 0.90, color: '#22c55e' },
+  { z: 4, name: t`阈值`, max: 1.05, color: '#eab308' },
+  { z: 5, name: t`最大摄氧`, max: 1.20, color: '#f97316' },
+  { z: 6, name: t`无氧`, max: 1.50, color: '#ef4444' },
+  { z: 7, name: t`神经肌肉`, max: Infinity, color: '#a855f7' },
 ];
 export function powerZone(watts, ftp) {
   if (!(ftp > 0) || !(watts > 0)) return null;
@@ -427,8 +428,8 @@ export class Ride {
   }
 
   static restore(route, snap) {
-    if (snap?.v !== 1 || snap.routeId !== route.id) throw new Error('快照与路线不匹配');
-    if (!Number.isFinite(snap.dist) || !Number.isFinite(snap.elapsed) || !Array.isArray(snap.samples)) throw new Error('快照数据损坏');
+    if (snap?.v !== 1 || snap.routeId !== route.id) throw new Error(t`快照与路线不匹配`);
+    if (!Number.isFinite(snap.dist) || !Number.isFinite(snap.elapsed) || !Array.isArray(snap.samples)) throw new Error(t`快照数据损坏`);
     const ride = new Ride(route, snap.rider);
     for (const k of ['dist', 'speed', 'moving', 'elapsed', 'started', 'finished', 'samples', 'nextSampleAt', 'segmentTimes', 'energyJ']) ride[k] = snap[k];
     ride.wallElapsed = Number.isFinite(snap.wallElapsed) ? Math.max(ride.elapsed, snap.wallElapsed) : ride.elapsed;
@@ -490,11 +491,12 @@ export class Ride {
       startD = endD;
       return `<Lap StartTime="${lapStartIso}"><TotalTimeSeconds>${lapSec.toFixed(1)}</TotalTimeSeconds><DistanceMeters>${lapDist.toFixed(1)}</DistanceMeters><Calories>${calories}</Calories><Intensity>Active</Intensity><TriggerMethod>Manual</TriggerMethod>\n<Track>\n${pts}\n</Track></Lap>`;
     }).join('\n');
+    const notes = t`VeloRealm 虚拟骑行：${escapeXml(this.route.name)}`;
     return `<?xml version="1.0" encoding="UTF-8"?>
 <TrainingCenterDatabase xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2" xmlns:ns3="http://www.garmin.com/xmlschemas/ActivityExtension/v2">
 <Activities><Activity Sport="Biking"><Id>${iso(0)}</Id>
 ${lapXml}
-<Notes>VeloRealm 虚拟骑行：${escapeXml(this.route.name)}</Notes>
+<Notes>${notes}</Notes>
 </Activity></Activities></TrainingCenterDatabase>`;
   }
 }

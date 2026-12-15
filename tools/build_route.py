@@ -19,6 +19,11 @@ from dem import Terrarium  # noqa: E402
 R_EARTH = 6371000.0
 
 
+def _en(src, *keys):
+    """可选的英文字段（name_en / region_en / description_en）：source.json 里有就原样带进产物，供英文界面显示。"""
+    return {f"{k}_en": src[f"{k}_en"] for k in keys if src.get(f"{k}_en")}
+
+
 def haversine(lon1, lat1, lon2, lat2):
     p1, p2 = math.radians(lat1), math.radians(lat2)
     dp, dl = p2 - p1, math.radians(lon2 - lon1)
@@ -194,7 +199,7 @@ def build(route_dir, step, sigma):
     for seg in src.get("segments", []):
         i0 = resolve(seg["from"], 0)
         i1 = resolve(seg["to"], len(pts) - 1)
-        s = {"id": seg["id"], "name": seg["name"], "timed": seg.get("timed", False),
+        s = {"id": seg["id"], "name": seg["name"], **_en(seg, "name"), "timed": seg.get("timed", False),
              "start_index": i0, "end_index": i1, "start_m": round(dist[i0], 1), "end_m": round(dist[i1], 1)}
         s.update(seg_stats(ele, dist, i0, i1))
         s["raw_terrarium_gain_m"] = round(total_gain(terr[i0:i1 + 1]), 1)
@@ -220,8 +225,8 @@ def build(route_dir, step, sigma):
 
     route = {
         "schema": "velorealm.route/1",
-        "id": src["id"], "name": src["name"], "region": src.get("region"), "type": src.get("type"),
-        "description": src.get("description"),
+        "id": src["id"], "name": src["name"], **_en(src, "name"), "region": src.get("region"), **_en(src, "region"),
+        "type": src.get("type"), "description": src.get("description"), **_en(src, "description"),
         "built": date.today().isoformat(),
         "processing": {"step_m": step, "smooth_sigma_m": sigma, "grade_half_span_m": 50,
                        "elevation": "Terrarium z14 与 SRTM 取均值；两者偏差超过中位偏差 ±25 m 时用 SRTM；Hampel 滤波剔除尖刺；高斯平滑",
@@ -252,7 +257,8 @@ def update_index(route_dir, route):
         with open(path, encoding="utf-8") as fh:
             index = [r for r in json.load(fh) if r["id"] != route["id"]]
     s = route["summary"]
-    index.append({"id": route["id"], "name": route["name"], "region": route.get("region"), "type": route.get("type"),
+    index.append({"id": route["id"], "name": route["name"], **_en(route, "name"), "region": route.get("region"), **_en(route, "region"),
+                  "type": route.get("type"),
                   "length_m": s["length_m"], "gain_m": s["gain_m"], "path": f"{os.path.basename(os.path.abspath(route_dir))}/route.json"})
     index.sort(key=lambda r: r["id"])
     with open(path, "w", encoding="utf-8") as fh:

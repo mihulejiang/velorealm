@@ -5,6 +5,7 @@ const { contextBridge, ipcRenderer } = require('electron')
 contextBridge.exposeInMainWorld('velorealmDesktop', {
   platform: process.platform,
   setPowerSaveBlocker: (active) => ipcRenderer.invoke('desktop:power-save', !!active),
+  setLanguage: (lang) => ipcRenderer.send('desktop:ui-lang', lang === 'en' ? 'en' : 'zh'),
   setRideActive: (active, saving) => ipcRenderer.send('desktop:ride-active', !!active, !!saving),
   getVeloTraceStatus: () => ipcRenderer.invoke('desktop:velotrace-status'),
   getVeloTraceAthleteSummary: () => ipcRenderer.invoke('desktop:velotrace-athlete'),

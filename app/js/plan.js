@@ -4,6 +4,7 @@
 import { isoDate, ftpOn } from './athlete.js';
 import { estimateWorkout, findWorkout } from './workout.js';
 import { rideStats } from './stats.js';
+import { t } from './i18n.js';
 
 /** 某日所在周的周一 */
 export function weekStart(date) {
@@ -135,89 +136,89 @@ export const newPlanId = (now = Date.now()) => `p-${now.toString(36)}-${Math.flo
 export const PLAN_TEMPLATES = [
   {
     id: 'ftp-boost-4w',
-    name: '4 周 FTP 提升',
+    name: t`4 周 FTP 提升`,
     weeks: 4,
-    summary: '甜区打底 → 阈值拉升 → VO2max 冲顶 → 减量与 FTP 复测（每周 4 练）',
+    summary: t`甜区打底 → 阈值拉升 → VO2max 冲顶 → 减量与 FTP 复测（每周 4 练）`,
     sessions: [
       // 第 1 周：甜区筑基
-      { week: 0, day: 1, workoutId: 'sweetspot-3x10', note: 'W1 甜区起步，保持 85–95 rpm 稳态输出' },
-      { week: 0, day: 3, workoutId: 'endurance-45', note: 'W1 有氧恢复衔接，严控 Z2 心率' },
-      { week: 0, day: 4, workoutId: 'tempo-sweetspot-climb', note: 'W1 节奏与甜区混合推坡' },
-      { week: 0, day: 6, workoutId: 'endurance-45', note: 'W1 周末有氧耐力巩固' },
+      { week: 0, day: 1, workoutId: 'sweetspot-3x10', note: t`W1 甜区起步，保持 85–95 rpm 稳态输出` },
+      { week: 0, day: 3, workoutId: 'endurance-45', note: t`W1 有氧恢复衔接，严控 Z2 心率` },
+      { week: 0, day: 4, workoutId: 'tempo-sweetspot-climb', note: t`W1 节奏与甜区混合推坡` },
+      { week: 0, day: 6, workoutId: 'endurance-45', note: t`W1 周末有氧耐力巩固` },
       // 第 2 周：阈值进阶
-      { week: 1, day: 1, workoutId: 'threshold-2x20', note: 'W2 阈值核心课，均匀配速勿前快后慢' },
-      { week: 1, day: 3, workoutId: 'recovery-30', note: 'W2 高踏频主动排酸' },
-      { week: 1, day: 4, workoutId: 'sweetspot-3x10', note: 'W2 甜区持续耐力强化' },
-      { week: 1, day: 6, workoutId: 'tempo-sweetspot-climb', note: 'W2 周末肌耐力爬坡' },
+      { week: 1, day: 1, workoutId: 'threshold-2x20', note: t`W2 阈值核心课，均匀配速勿前快后慢` },
+      { week: 1, day: 3, workoutId: 'recovery-30', note: t`W2 高踏频主动排酸` },
+      { week: 1, day: 4, workoutId: 'sweetspot-3x10', note: t`W2 甜区持续耐力强化` },
+      { week: 1, day: 6, workoutId: 'tempo-sweetspot-climb', note: t`W2 周末肌耐力爬坡` },
       // 第 3 周：峰值刺激
-      { week: 2, day: 1, workoutId: 'vo2-5x3', note: 'W3 VO2max 抬升天花板，组间充分恢复' },
-      { week: 2, day: 3, workoutId: 'recovery-30', note: 'W3 轻松恢复骑' },
-      { week: 2, day: 4, workoutId: 'threshold-2x20', note: 'W3 阈值强化，检验疲劳下保持能力' },
-      { week: 2, day: 6, workoutId: 'endurance-45', note: 'W3 有氧长骑巩固' },
+      { week: 2, day: 1, workoutId: 'vo2-5x3', note: t`W3 VO2max 抬升天花板，组间充分恢复` },
+      { week: 2, day: 3, workoutId: 'recovery-30', note: t`W3 轻松恢复骑` },
+      { week: 2, day: 4, workoutId: 'threshold-2x20', note: t`W3 阈值强化，检验疲劳下保持能力` },
+      { week: 2, day: 6, workoutId: 'endurance-45', note: t`W3 有氧长骑巩固` },
       // 第 4 周：减量恢复 + FTP 复测
-      { week: 3, day: 1, workoutId: 'recovery-30', note: 'W4 减量周：轻踩保持腿感' },
-      { week: 3, day: 3, workoutId: 'neuromuscular-sprints', note: 'W4 赛前/测前短冲激活神经肌肉' },
-      { week: 3, day: 5, workoutId: 'ftp-ramp', note: 'W4 Ramp Test 复测新 FTP（精力充沛时执行）' },
-      { week: 3, day: 6, workoutId: 'recovery-30', note: 'W4 测试后轻松冷身排酸' },
+      { week: 3, day: 1, workoutId: 'recovery-30', note: t`W4 减量周：轻踩保持腿感` },
+      { week: 3, day: 3, workoutId: 'neuromuscular-sprints', note: t`W4 赛前/测前短冲激活神经肌肉` },
+      { week: 3, day: 5, workoutId: 'ftp-ramp', note: t`W4 Ramp Test 复测新 FTP（精力充沛时执行）` },
+      { week: 3, day: 6, workoutId: 'recovery-30', note: t`W4 测试后轻松冷身排酸` },
     ],
   },
   {
     id: 'climb-prep-4w',
-    name: '4 周爬坡备赛',
+    name: t`4 周爬坡备赛`,
     weeks: 4,
-    summary: '低踏频肌耐力推坡 + 阈值稳态输出 + 赛前减量激活（每周 4 练）',
+    summary: t`低踏频肌耐力推坡 + 阈值稳态输出 + 赛前减量激活（每周 4 练）`,
     sessions: [
       // 第 1 周
-      { week: 0, day: 1, workoutId: 'tempo-sweetspot-climb', note: 'W1 适应 75–80 rpm 坐姿爬坡发力' },
-      { week: 0, day: 3, workoutId: 'endurance-45', note: 'W1 有氧基础' },
-      { week: 0, day: 4, workoutId: 'sweetspot-3x10', note: 'W1 长坡甜区巡航' },
-      { week: 0, day: 6, workoutId: 'tempo-sweetspot-climb', note: 'W1 周末模拟长爬坡配速' },
+      { week: 0, day: 1, workoutId: 'tempo-sweetspot-climb', note: t`W1 适应 75–80 rpm 坐姿爬坡发力` },
+      { week: 0, day: 3, workoutId: 'endurance-45', note: t`W1 有氧基础` },
+      { week: 0, day: 4, workoutId: 'sweetspot-3x10', note: t`W1 长坡甜区巡航` },
+      { week: 0, day: 6, workoutId: 'tempo-sweetspot-climb', note: t`W1 周末模拟长爬坡配速` },
       // 第 2 周
-      { week: 1, day: 1, workoutId: 'threshold-2x20', note: 'W2 阈值推坡核心课（适合配妙峰山/戒台寺路线）' },
-      { week: 1, day: 3, workoutId: 'recovery-30', note: 'W2 主动恢复' },
-      { week: 1, day: 4, workoutId: 'tempo-sweetspot-climb', note: 'W2 爬坡节奏切换' },
-      { week: 1, day: 6, workoutId: 'sweetspot-3x10', note: 'W2 甜区肌耐力' },
+      { week: 1, day: 1, workoutId: 'threshold-2x20', note: t`W2 阈值推坡核心课（适合配妙峰山/戒台寺路线）` },
+      { week: 1, day: 3, workoutId: 'recovery-30', note: t`W2 主动恢复` },
+      { week: 1, day: 4, workoutId: 'tempo-sweetspot-climb', note: t`W2 爬坡节奏切换` },
+      { week: 1, day: 6, workoutId: 'sweetspot-3x10', note: t`W2 甜区肌耐力` },
       // 第 3 周
-      { week: 2, day: 1, workoutId: 'vo2-5x3', note: 'W3 应对陡坡拉扯与坡顶加速' },
-      { week: 2, day: 3, workoutId: 'recovery-30', note: 'W3 轻松排酸' },
-      { week: 2, day: 4, workoutId: 'threshold-2x20', note: 'W3 长坡阈值配速模拟' },
-      { week: 2, day: 6, workoutId: 'tempo-sweetspot-climb', note: 'W3 最后一次高负荷爬坡日' },
+      { week: 2, day: 1, workoutId: 'vo2-5x3', note: t`W3 应对陡坡拉扯与坡顶加速` },
+      { week: 2, day: 3, workoutId: 'recovery-30', note: t`W3 轻松排酸` },
+      { week: 2, day: 4, workoutId: 'threshold-2x20', note: t`W3 长坡阈值配速模拟` },
+      { week: 2, day: 6, workoutId: 'tempo-sweetspot-climb', note: t`W3 最后一次高负荷爬坡日` },
       // 第 4 周：赛前减量
-      { week: 3, day: 1, workoutId: 'sweetspot-3x10', note: 'W4 减量保持强度（可微降强度至 95%）' },
-      { week: 3, day: 3, workoutId: 'recovery-30', note: 'W4 轻踩恢复' },
-      { week: 3, day: 4, workoutId: 'neuromuscular-sprints', note: 'W4 赛前 48 小时神经激活' },
-      { week: 3, day: 6, workoutId: 'recovery-30', note: 'W4 赛日/完赛后放松恢复' },
+      { week: 3, day: 1, workoutId: 'sweetspot-3x10', note: t`W4 减量保持强度（可微降强度至 95%）` },
+      { week: 3, day: 3, workoutId: 'recovery-30', note: t`W4 轻踩恢复` },
+      { week: 3, day: 4, workoutId: 'neuromuscular-sprints', note: t`W4 赛前 48 小时神经激活` },
+      { week: 3, day: 6, workoutId: 'recovery-30', note: t`W4 赛日/完赛后放松恢复` },
     ],
   },
   {
     id: 'aerobic-base-3w',
-    name: '3 周有氧耐力基础',
+    name: t`3 周有氧耐力基础`,
     weeks: 3,
-    summary: '稳步建立 Z2 有氧引擎与轻甜区衔接，适合回归训练或冬训打底（每周 4 练）',
+    summary: t`稳步建立 Z2 有氧引擎与轻甜区衔接，适合回归训练或冬训打底（每周 4 练）`,
     sessions: [
       // 第 1 周
-      { week: 0, day: 1, workoutId: 'endurance-45', note: 'W1 轻松 Z2 有氧，保持顺畅踩踏' },
-      { week: 0, day: 3, workoutId: 'recovery-30', note: 'W1 高踏频技术练习' },
-      { week: 0, day: 4, workoutId: 'endurance-45', note: 'W1 有氧耐力巩固' },
-      { week: 0, day: 6, workoutId: 'endurance-45', note: 'W1 周末有氧基础' },
+      { week: 0, day: 1, workoutId: 'endurance-45', note: t`W1 轻松 Z2 有氧，保持顺畅踩踏` },
+      { week: 0, day: 3, workoutId: 'recovery-30', note: t`W1 高踏频技术练习` },
+      { week: 0, day: 4, workoutId: 'endurance-45', note: t`W1 有氧耐力巩固` },
+      { week: 0, day: 6, workoutId: 'endurance-45', note: t`W1 周末有氧基础` },
       // 第 2 周
-      { week: 1, day: 1, workoutId: 'endurance-45', note: 'W2 Z2 稳定心率漂移' },
-      { week: 1, day: 2, workoutId: 'sweetspot-3x10', note: 'W2 引入首次甜区刺激' },
-      { week: 1, day: 4, workoutId: 'recovery-30', note: 'W2 主动恢复' },
-      { week: 1, day: 6, workoutId: 'tempo-sweetspot-climb', note: 'W2 节奏有氧提升' },
+      { week: 1, day: 1, workoutId: 'endurance-45', note: t`W2 Z2 稳定心率漂移` },
+      { week: 1, day: 2, workoutId: 'sweetspot-3x10', note: t`W2 引入首次甜区刺激` },
+      { week: 1, day: 4, workoutId: 'recovery-30', note: t`W2 主动恢复` },
+      { week: 1, day: 6, workoutId: 'tempo-sweetspot-climb', note: t`W2 节奏有氧提升` },
       // 第 3 周
-      { week: 2, day: 1, workoutId: 'sweetspot-3x10', note: 'W3 甜区有氧衔接' },
-      { week: 2, day: 3, workoutId: 'endurance-45', note: 'W3 有氧巡航' },
-      { week: 2, day: 4, workoutId: 'neuromuscular-sprints', note: 'W3 短冲保持踏频活力' },
-      { week: 2, day: 6, workoutId: 'recovery-30', note: 'W3 基础期收尾恢复' },
+      { week: 2, day: 1, workoutId: 'sweetspot-3x10', note: t`W3 甜区有氧衔接` },
+      { week: 2, day: 3, workoutId: 'endurance-45', note: t`W3 有氧巡航` },
+      { week: 2, day: 4, workoutId: 'neuromuscular-sprints', note: t`W3 短冲保持踏频活力` },
+      { week: 2, day: 6, workoutId: 'recovery-30', note: t`W3 基础期收尾恢复` },
     ],
   },
 ];
 
 /** 按指定模板与起始周（自动对齐到周一）生成多周训练计划条目列表 */
 export function applyPlanTemplate(templateId, startDate, { idGen = newPlanId, baseOrder = Date.now() } = {}) {
-  const tpl = PLAN_TEMPLATES.find((t) => t.id === templateId);
-  if (!tpl) throw new Error(`未知训练计划模板：${templateId}`);
+  const tpl = PLAN_TEMPLATES.find((x) => x.id === templateId);
+  if (!tpl) throw new Error(t`未知训练计划模板：${templateId}`);
   const monday = weekStart(startDate);
   return tpl.sessions.map((s, idx) => ({
     id: idGen(baseOrder + idx),

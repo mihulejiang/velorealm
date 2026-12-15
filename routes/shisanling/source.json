@@ -1,9 +1,12 @@
 {
   "id": "shisanling",
   "name": "十三陵水库环湖",
+  "name_en": "Ming Tombs Reservoir Loop",
   "region": "北京市昌平区",
+  "region_en": "Changping, Beijing",
   "type": "loop",
   "description": "水库东路起步顺时针绕十三陵水库一圈：西北岸水库西路、南岸大坝、东岸水库北路回到起点。小起伏路面，适合热身和节奏骑。",
+  "description_en": "A clockwise lap of the Ming Tombs Reservoir from Shuiku East Road: the west road along the northwest shore, the dam on the south side, and the north road back along the east shore. Rolling terrain, good for warm-ups and tempo riding.",
   "geometry": {
     "file": "geometry.geojson",
     "generator": "BRouter https://brouter.de , profile=fastbike, 2026-12-03",
@@ -16,7 +19,7 @@
     "manual_edits": ["途经点改用环湖道路的中点：用道路中心点作途经点会产生 6 处折返支线；改到环湖路中点仍有 1 处，最终改用水库西路"]
   },
   "segments": [
-    {"id": "lap", "name": "环湖一圈", "from": "start", "to": "end", "timed": true}
+    {"id": "lap", "name": "环湖一圈", "name_en": "Reservoir lap", "from": "start", "to": "end", "timed": true}
   ],
   "benchmarks": [
     {"segment": "lap", "length_km": 12.98, "note": "“环十三陵水库骑行路线”，起点水库东路；获评 2024 中国骑行地图百条精品骑行路线", "source": "北京日报", "url": "https://xinwen.bjd.com.cn/content/s673c9d1bd5de2322cbf93f2b.html"},
