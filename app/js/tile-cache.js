@@ -1,6 +1,7 @@
 // 路线沿线离线底图与 Terrarium DEM 瓦片缓存（独立 IndexedDB 库 velorealm-tiles）。
 // 支持白名单路径校验、单事务原子合并 routeIds、配额不足显式中止、断网高缩放级祖先瓦片裁剪放大回退，
 // 以及纯坐标/缓存编排函数（可在 Node 中以内存后端做完整单元测试）。
+import { t } from './i18n.js';
 
 export const TILE_DB_NAME = 'velorealm-tiles';
 export const TILE_DB_VERSION = 1;
@@ -220,7 +221,7 @@ export async function cropTileImage(bytes, contentType, crop) {
 function createIndexedDbBackend() {
   let dbp = null;
   const open = () => {
-    if (typeof indexedDB === 'undefined') return Promise.reject(new Error('IndexedDB 不可用'));
+    if (typeof indexedDB === 'undefined') return Promise.reject(new Error(t`IndexedDB 不可用`));
     dbp ||= new Promise((resolve, reject) => {
       const req = indexedDB.open(TILE_DB_NAME, TILE_DB_VERSION);
       req.onupgradeneeded = () => {
@@ -241,12 +242,12 @@ function createIndexedDbBackend() {
   const tx = async (store, mode, fn) => {
     const d = await open();
     return new Promise((resolve, reject) => {
-      const t = d.transaction(store, mode);
+      const txn = d.transaction(store, mode);
       let req;
-      try { req = fn(t.objectStore(store)); } catch (err) { reject(err); return; }
-      t.oncomplete = () => resolve(req?.result);
-      t.onerror = () => reject(t.error || req?.error || new Error('瓦片缓存事务失败'));
-      t.onabort = () => reject(t.error || new Error('瓦片缓存事务中止'));
+      try { req = fn(txn.objectStore(store)); } catch (err) { reject(err); return; }
+      txn.oncomplete = () => resolve(req?.result);
+      txn.onerror = () => reject(txn.error || req?.error || new Error(t`瓦片缓存事务失败`));
+      txn.onabort = () => reject(txn.error || new Error(t`瓦片缓存事务中止`));
     });
   };
   return {
@@ -255,8 +256,8 @@ function createIndexedDbBackend() {
     putTileAtomic: async (url, buf, contentType, routeId) => {
       const d = await open();
       return new Promise((resolve, reject) => {
-        const t = d.transaction('tiles', 'readwrite');
-        const s = t.objectStore('tiles');
+        const txn = d.transaction('tiles', 'readwrite');
+        const s = txn.objectStore('tiles');
         const getReq = s.get(url);
         getReq.onsuccess = () => {
           const existing = getReq.result;
@@ -271,9 +272,9 @@ function createIndexedDbBackend() {
             updatedAt: Date.now(),
           });
         };
-        t.oncomplete = () => resolve();
-        t.onerror = () => reject(t.error || getReq.error || new Error('写入瓦片失败'));
-        t.onabort = () => reject(t.error || new Error('写入瓦片事务中止'));
+        txn.oncomplete = () => resolve();
+        txn.onerror = () => reject(txn.error || getReq.error || new Error(t`写入瓦片失败`));
+        txn.onabort = () => reject(txn.error || new Error(t`写入瓦片事务中止`));
       });
     },
     attachRouteAtomic: async (url, routeId) => {
@@ -479,7 +480,7 @@ export function createTileCache(backend = createIndexedDbBackend()) {
     cropFn = cropTileImage,
   } = {}) {
     const cleanUrl = fromVeloTileUrl(url);
-    if (!cleanUrl) throw new Error('拒绝访问非白名单瓦片源');
+    if (!cleanUrl) throw new Error(t`拒绝访问非白名单瓦片源`);
     const hit = await getTile(cleanUrl);
     if (hit) {
       if (routeId) attachRouteToTile(cleanUrl, routeId);
@@ -497,13 +498,13 @@ export function createTileCache(backend = createIndexedDbBackend()) {
           }
           return { bytes: buf, contentType, fromCache: false };
         }
-        fetchErr = new Error(`瓦片下载失败（HTTP ${resp.status}）`);
+        fetchErr = new Error(t`瓦片下载失败（HTTP ${resp.status}）`);
       } catch (err) {
         if (signal?.aborted || err?.name === 'AbortError') throw err;
         fetchErr = err;
       }
     } else {
-      fetchErr = new Error('离线且瓦片未缓存');
+      fetchErr = new Error(t`离线且瓦片未缓存`);
     }
 
     if (allowAncestorFallback) {
@@ -536,7 +537,7 @@ export function createTileCache(backend = createIndexedDbBackend()) {
     onProgress = null,
     fetchFn = globalThis.fetch,
   } = {}) {
-    if (!routeJson?.id) throw new Error('缺少路线信息');
+    if (!routeJson?.id) throw new Error(t`缺少路线信息`);
     const basePlan = basemapTemplate
       ? planRouteTiles(routeJson, zooms, { padTiles, maxTiles: maxBasemapTiles })
       : { tiles: [], truncated: false, maxZoomCovered: null };
@@ -551,7 +552,7 @@ export function createTileCache(backend = createIndexedDbBackend()) {
       for (const c of coords) {
         const expanded = expandTileUrl(template, c);
         const safe = fromVeloTileUrl(expanded);
-        if (!safe) throw new Error(`拒绝预缓存非白名单瓦片源：${expanded}`);
+        if (!safe) throw new Error(t`拒绝预缓存非白名单瓦片源：${expanded}`);
         if (!urlSet.has(safe)) { urlSet.add(safe); urls.push(safe); }
       }
     };
@@ -655,7 +656,7 @@ export function createTileCache(backend = createIndexedDbBackend()) {
       cached,
       failed,
       bytes,
-      ...(quotaExceeded ? { error: '本机离线存储空间已满，请先清理离线地图缓存后重试' } : {}),
+      ...(quotaExceeded ? { error: t`本机离线存储空间已满，请先清理离线地图缓存后重试` } : {}),
     };
   }
 

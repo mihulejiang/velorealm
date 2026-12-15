@@ -1,5 +1,6 @@
 // FTMS（Fitness Machine Service, 0x1826）、心率（0x180D）、独立功率计 CPS（0x1818）与踏频速度计 CSC（0x1816）的纯编解码函数，不依赖浏览器，可在 Node 中测试。
 // 规范：Bluetooth SIG FTMS v1.0（Indoor Bike Data 4.9；Control Point 4.16；Machine Status 4.17；Feature 4.3）；CPS v1.1（0x2A63）；CSC v1.0（0x2A5B）。
+import { t } from './i18n.js';
 
 export const UUID = {
   FTMS_SERVICE: 0x1826,
@@ -31,10 +32,10 @@ export const OP = {
 };
 
 export const SPIN_DOWN_STATUS = {
-  0x01: '已请求 Spindown 校准，请加速至目标速度',
-  0x02: 'Spindown 校准成功',
-  0x03: 'Spindown 校准失败，请重试',
-  0x04: '已达目标速度，请立即停止踩踏并让飞轮自由滑行',
+  0x01: t`已请求 Spindown 校准，请加速至目标速度`,
+  0x02: t`Spindown 校准成功`,
+  0x03: t`Spindown 校准失败，请重试`,
+  0x04: t`已达目标速度，请立即停止踩踏并让飞轮自由滑行`,
 };
 
 export const MACHINE_STATUS_OP = {
@@ -50,7 +51,7 @@ export const MACHINE_STATUS_OP = {
   CONTROL_LOST: 0xff,
 };
 
-export const RESULT = { 0x01: '成功', 0x02: '不支持该指令', 0x03: '参数无效', 0x04: '执行失败', 0x05: '未获得控制权' };
+export const RESULT = { 0x01: t`成功`, 0x02: t`不支持该指令`, 0x03: t`参数无效`, 0x04: t`执行失败`, 0x05: t`未获得控制权` };
 
 const clampInt = (v, lo, hi) => Math.max(lo, Math.min(hi, Math.round(v)));
 
@@ -103,7 +104,7 @@ export function parseControlResponse(dv) {
   if (!dv || dv.byteLength < 3 || dv.getUint8(0) !== OP.RESPONSE) return null;
   const requestOp = dv.getUint8(1);
   const result = dv.getUint8(2);
-  const out = { requestOp, result, ok: result === 0x01, text: RESULT[result] ?? `未知(${result})` };
+  const out = { requestOp, result, ok: result === 0x01, text: RESULT[result] ?? t`未知(${result})` };
   if (requestOp === OP.SPIN_DOWN_CONTROL && result === 0x01 && dv.byteLength >= 7) {
     out.targetSpeedLowKmh = dv.getUint16(3, true) / 100;
     out.targetSpeedHighKmh = dv.getUint16(5, true) / 100;
@@ -126,26 +127,26 @@ export function parseMachineStatus(dv) {
       kind: 'spindown',
       spinDownCode: code,
       spinDownState: kind,
-      text: SPIN_DOWN_STATUS[code] ?? `Spindown 状态(${code})`,
+      text: SPIN_DOWN_STATUS[code] ?? t`Spindown 状态(${code})`,
     };
   }
-  if (op === MACHINE_STATUS_OP.RESET) return { op, kind: 'reset', text: '设备已重置' };
+  if (op === MACHINE_STATUS_OP.RESET) return { op, kind: 'reset', text: t`设备已重置` };
   if (op === MACHINE_STATUS_OP.STOPPED_OR_PAUSED) {
     const reason = dv.byteLength >= 2 ? dv.getUint8(1) : 0;
-    return { op, kind: 'stopped', reason, text: reason === 0x02 ? '骑行台已暂停' : '骑行台已停止' };
+    return { op, kind: 'stopped', reason, text: reason === 0x02 ? t`骑行台已暂停` : t`骑行台已停止` };
   }
-  if (op === MACHINE_STATUS_OP.STARTED_OR_RESUMED) return { op, kind: 'started', text: '骑行台已开始/恢复' };
+  if (op === MACHINE_STATUS_OP.STARTED_OR_RESUMED) return { op, kind: 'started', text: t`骑行台已开始/恢复` };
   if (op === MACHINE_STATUS_OP.TARGET_POWER_CHANGED && dv.byteLength >= 3) {
     const watts = dv.getInt16(1, true);
-    return { op, kind: 'target-power', watts, text: `目标功率已变更为 ${watts} W` };
+    return { op, kind: 'target-power', watts, text: t`目标功率已变更为 ${watts} W` };
   }
   if (op === MACHINE_STATUS_OP.TARGET_RESISTANCE_CHANGED && dv.byteLength >= 3) {
     const level = dv.getInt16(1, true) / 10;
-    return { op, kind: 'target-resistance', level, text: `目标阻力已变更为 ${level}` };
+    return { op, kind: 'target-resistance', level, text: t`目标阻力已变更为 ${level}` };
   }
-  if (op === MACHINE_STATUS_OP.SIMULATION_CHANGED) return { op, kind: 'simulation', text: '坡度模拟参数已更新' };
-  if (op === MACHINE_STATUS_OP.CONTROL_LOST) return { op, kind: 'control-lost', text: '控制权已丢失' };
-  return { op, kind: 'other', text: `状态码 0x${op.toString(16).padStart(2, '0')}` };
+  if (op === MACHINE_STATUS_OP.SIMULATION_CHANGED) return { op, kind: 'simulation', text: t`坡度模拟参数已更新` };
+  if (op === MACHINE_STATUS_OP.CONTROL_LOST) return { op, kind: 'control-lost', text: t`控制权已丢失` };
+  return { op, kind: 'other', text: t`状态码 0x${op.toString(16).padStart(2, '0')}` };
 }
 
 /** 解析 Fitness Machine Feature（两个 uint32） */

@@ -1,9 +1,12 @@
 {
   "id": "jietaisi",
   "name": "戒台寺爬坡",
+  "name_en": "Jietai Temple Climb",
   "region": "北京市门头沟区",
+  "region_en": "Mentougou, Beijing",
   "type": "climb",
   "description": "石门营环岛起步，沿石龙南路缓坡到苛萝坨桥，再沿京昆路（X021）爬到戒台寺三岔口垭口。",
+  "description_en": "Starts at the Shimenying roundabout, rolls up Shilong South Road to Keluotuo Bridge, then climbs Jingkun Road (X021) to the pass at the Jietai Temple junction.",
   "geometry": {
     "file": "geometry.geojson",
     "generator": "BRouter https://brouter.de , profile=fastbike, 2026-12-03",
@@ -41,6 +44,7 @@
     {
       "id": "leadin",
       "name": "石龙南路缓坡",
+      "name_en": "Shilong South Road lead-in",
       "from": "start",
       "to": {
         "lat": 39.8810645,
@@ -50,6 +54,7 @@
     {
       "id": "climb",
       "name": "戒台寺正式爬坡（苛萝坨桥→垭口）",
+      "name_en": "Jietai Temple climb (Keluotuo Bridge → pass)",
       "from": {
         "lat": 39.8810645,
         "lon": 116.0902109

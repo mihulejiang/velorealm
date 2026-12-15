@@ -1,6 +1,7 @@
 // Local VeloTrace data bridge (loopback HTTP only, redirect: 'manual', credentials: 'omit').
 // Reuses local-sign-in bearer tokens and provides athlete summary, recent activity listing,
 // and versioned ride-package fetching for indoor route replay.
+const { L } = require('./lang')
 const { parseLoopbackHttpUrl, SAFE_ID_RE } = require('./helpers')
 
 const TOKEN_TTL_MS = 4 * 60 * 1000
@@ -20,7 +21,7 @@ function createVeloTraceBridge({ fetch, detectVeloTrace, now = () => Date.now() 
   async function resolveRunningUrl() {
     const status = await detectVeloTrace()
     const base = parseLoopbackHttpUrl(status?.running ? status.url : null)
-    if (!base) return { ok: false, error: '未检测到运行中的本机 VeloTrace' }
+    if (!base) return { ok: false, error: L('未检测到运行中的本机 VeloTrace', 'VeloTrace is not running on this computer') }
     return { ok: true, url: base.origin }
   }
 
@@ -39,19 +40,19 @@ function createVeloTraceBridge({ fetch, detectVeloTrace, now = () => Date.now() 
         signal: ac.signal,
       })
       if (resp.status === 404) {
-        return { ok: false, error: '当前本机 VeloTrace 未开启桌面免登录模式' }
+        return { ok: false, error: L('当前本机 VeloTrace 未开启桌面免登录模式', 'Local sign-in is not enabled in this VeloTrace') }
       }
       if (!resp.ok) {
-        return { ok: false, error: `本机 VeloTrace 本地鉴权失败（HTTP ${resp.status}）` }
+        return { ok: false, error: L(`本机 VeloTrace 本地鉴权失败（HTTP ${resp.status}）`, `VeloTrace local sign-in failed (HTTP ${resp.status})`) }
       }
       const data = await resp.json().catch(() => null)
       if (data?.next_step === 'tokens' && typeof data.access_token === 'string' && data.access_token) {
         cachedToken = { url, token: data.access_token, expiresAt: now() + TOKEN_TTL_MS }
         return { ok: true, token: data.access_token }
       }
-      return { ok: false, error: '请先在 VeloTrace 中完成账号初始化或登录' }
+      return { ok: false, error: L('请先在 VeloTrace 中完成账号初始化或登录', 'Finish account setup or sign in to VeloTrace first') }
     } catch (err) {
-      return { ok: false, error: `连接 VeloTrace 鉴权失败：${err?.message || '请求异常'}` }
+      return { ok: false, error: L(`连接 VeloTrace 鉴权失败：${err?.message || '请求异常'}`, `Could not sign in to VeloTrace: ${err?.message || 'request failed'}`) }
     } finally {
       clearTimeout(timer)
     }
@@ -79,20 +80,20 @@ function createVeloTraceBridge({ fetch, detectVeloTrace, now = () => Date.now() 
           continue
         }
         if (!resp.ok) {
-          return { ok: false, status: resp.status, error: `VeloTrace 接口返回 HTTP ${resp.status}` }
+          return { ok: false, status: resp.status, error: L(`VeloTrace 接口返回 HTTP ${resp.status}`, `VeloTrace returned HTTP ${resp.status}`) }
         }
         const data = await resp.json().catch(() => null)
         if (data == null) {
-          return { ok: false, error: 'VeloTrace 返回了无效的 JSON 响应' }
+          return { ok: false, error: L('VeloTrace 返回了无效的 JSON 响应', 'VeloTrace returned an invalid JSON response') }
         }
         return { ok: true, data }
       } catch (err) {
-        return { ok: false, error: `请求 VeloTrace 失败：${err?.message || '连接超时'}` }
+        return { ok: false, error: L(`请求 VeloTrace 失败：${err?.message || '连接超时'}`, `Request to VeloTrace failed: ${err?.message || 'timed out'}`) }
       } finally {
         clearTimeout(timer)
       }
     }
-    return { ok: false, error: 'VeloTrace 本地令牌已失效' }
+    return { ok: false, error: L('VeloTrace 本地令牌已失效', 'The VeloTrace local token has expired') }
   }
 
   async function getVeloTraceAthleteSummary() {
@@ -150,7 +151,7 @@ function createVeloTraceBridge({ fetch, detectVeloTrace, now = () => Date.now() 
       if (!SAFE_ID_RE.test(id)) continue
       items.push({
         id,
-        name: String(it.name || '未命名活动').trim() || '未命名活动',
+        name: String(it.name || '').trim() || L('未命名活动', 'Untitled activity'),
         startTime: typeof it.start_time === 'string' ? it.start_time : (typeof it.startTime === 'string' ? it.startTime : null),
         distanceM: Math.max(0, finiteNum(it.distance_m ?? it.distance) ?? 0),
         elevationGainM: finiteNum(it.elevation_gain_m ?? it.elevation_gain),
@@ -164,7 +165,7 @@ function createVeloTraceBridge({ fetch, detectVeloTrace, now = () => Date.now() 
   async function fetchVeloTraceRidePackage(activityId) {
     const id = String(activityId ?? '').trim()
     if (!SAFE_ID_RE.test(id)) {
-      return { ok: false, error: '无效的活动 ID' }
+      return { ok: false, error: L('无效的活动 ID', 'Invalid activity ID') }
     }
     const target = await resolveRunningUrl()
     if (!target.ok) return target
@@ -182,7 +183,7 @@ function createVeloTraceBridge({ fetch, detectVeloTrace, now = () => Date.now() 
       typeof pkg.activity !== 'object' ||
       !Array.isArray(pkg.points)
     ) {
-      return { ok: false, error: 'VeloTrace 返回的骑行数据包格式不兼容' }
+      return { ok: false, error: L('VeloTrace 返回的骑行数据包格式不兼容', 'The ride package from VeloTrace is in an incompatible format') }
     }
     return { ok: true, package: pkg }
   }

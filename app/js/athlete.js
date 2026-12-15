@@ -1,4 +1,5 @@
 // 运动员档案：FTP 历史（按生效日期）、心率区间。纯函数，不依赖 DOM。
+import { t } from './i18n.js';
 
 /** 本地日期 YYYY-MM-DD */
 export function isoDate(d = new Date()) {
@@ -24,14 +25,14 @@ export function ftpOn(history, date, fallback) {
 /** 心率区间（5 区）：有 LTHR 时按 %LTHR（Coggan），否则按 %最大心率 */
 export const HR_ZONE_DEFS = {
   lthr: { label: '%LTHR', bounds: [0.68, 0.83, 0.94, 1.05] },
-  max: { label: '%最大心率', bounds: [0.6, 0.7, 0.8, 0.9] },
+  max: { label: t`%最大心率`, bounds: [0.6, 0.7, 0.8, 0.9] },
 };
 export const HR_ZONES = [
-  { z: 1, name: '恢复', color: '#9ca3af' },
-  { z: 2, name: '耐力', color: '#378add' },
-  { z: 3, name: '节奏', color: '#22c55e' },
-  { z: 4, name: '阈值', color: '#eab308' },
-  { z: 5, name: '最大摄氧', color: '#f97316' },
+  { z: 1, name: t`恢复`, color: '#9ca3af' },
+  { z: 2, name: t`耐力`, color: '#378add' },
+  { z: 3, name: t`节奏`, color: '#22c55e' },
+  { z: 4, name: t`阈值`, color: '#eab308' },
+  { z: 5, name: t`最大摄氧`, color: '#f97316' },
 ];
 
 /** 心率区间依据；两者都没有时返回 null */

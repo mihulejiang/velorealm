@@ -1,5 +1,6 @@
 // 海拔剖面：整条路线按坡度着色，已骑部分压暗，骑手位置逐帧平滑，悬停显示读数。
 import { gradeColor } from './map3d.js';
+import { distUnit, distUnitMeters, eleVal, fmtDistU, fmtEleU } from './units.js';
 
 export class Profile {
   constructor(canvas, tip) {
@@ -55,15 +56,19 @@ export class Profile {
     c.fillStyle = 'rgba(208,206,198,.55)';
     c.strokeStyle = 'rgba(255,255,255,.06)';
     c.lineWidth = 1;
-    const eStep = niceStep((this.hi - this.lo) / 3);
-    for (let e = Math.ceil(this.lo / eStep) * eStep; e <= this.hi; e += eStep) {
-      c.beginPath(); c.moveTo(pad.l, Math.round(Y(e)) + 0.5); c.lineTo(W - pad.r, Math.round(Y(e)) + 0.5); c.stroke();
-      c.fillText(`${Math.round(e)}`, 2, Y(e) + 3);
+    // 刻度按当前显示单位（m / ft）取整；k 为每米对应的显示单位数
+    const k = eleVal(1);
+    const eStep = niceStep(((this.hi - this.lo) * k) / 3);
+    for (let e = Math.ceil((this.lo * k) / eStep) * eStep; e <= this.hi * k; e += eStep) {
+      const y = Y(e / k);
+      c.beginPath(); c.moveTo(pad.l, Math.round(y) + 0.5); c.lineTo(W - pad.r, Math.round(y) + 0.5); c.stroke();
+      c.fillText(`${Math.round(e)}`, 2, y + 3);
     }
     // 刻度间距按画布宽度取，保证标签间至少 44 px
-    const pxPerKm = (W - pad.l - pad.r) / (r.length / 1000);
-    const kmStep = [1, 2, 5, 10, 20, 50, 100].find((s) => s * pxPerKm >= 44) ?? 100;
-    for (let k = 0; k * 1000 <= r.length; k += kmStep) c.fillText(`${k} km`, Math.min(X(k * 1000) - 4, W - 34), H - 4);
+    const unitM = distUnitMeters();
+    const pxPerUnit = (W - pad.l - pad.r) / (r.length / unitM);
+    const dStep = [1, 2, 5, 10, 20, 50, 100].find((s) => s * pxPerUnit >= 44) ?? 100;
+    for (let n = 0; n * unitM <= r.length; n += dStep) c.fillText(`${n} ${distUnit()}`, Math.min(X(n * unitM) - 4, W - 34), H - 4);
 
     // 按坡度着色的填充（垂直渐变让底部融入背景）
     const fade = c.createLinearGradient(0, pad.t, 0, base);
@@ -117,7 +122,7 @@ export class Profile {
       const h = r.at(d);
       c.strokeStyle = 'rgba(255,255,255,.55)'; c.lineWidth = 1;
       c.beginPath(); c.moveTo(Math.round(X(d)) + 0.5, pad.t); c.lineTo(Math.round(X(d)) + 0.5, base); c.stroke();
-      this.tip.innerHTML = `<b>${(d / 1000).toFixed(2)} km</b><span>${Math.round(h.ele)} m</span><span style="color:${gradeColor(h.grade)}">${h.grade.toFixed(1)}%</span>`;
+      this.tip.innerHTML = `<b>${fmtDistU(d, 2)}</b><span>${fmtEleU(h.ele)}</span><span style="color:${gradeColor(h.grade)}">${h.grade.toFixed(1)}%</span>`;
       const tx = Math.min(Math.max(X(d) - 60, 4), W - 124);
       this.tip.style.transform = `translate(${tx}px, 0)`;
       this.tip.classList.add('show');

@@ -1,11 +1,13 @@
 // 骑行曲线：功率（按区间着色、10 s 平滑，虚线为 FTP，白线为课表目标）、心率、速度，以及可选的 W′bal 分道，共用时间轴；悬停显示读数。
 // 另有功率曲线图（对数时间轴）。
 import { powerZone } from './ride.js';
+import { t } from './i18n.js';
+import { speedVal, speedUnit, fmtSpeed } from './units.js';
 
 const LANES = [
-  { key: 'power', label: '功率', unit: 'W', color: '#5b9bff', smooth: 10 },
-  { key: 'hr', label: '心率', unit: 'bpm', color: '#e24b4a', smooth: 3 },
-  { key: 'speed', label: '速度', unit: 'km/h', color: '#378add', smooth: 3, scale: 3.6 },
+  { key: 'power', label: t`功率`, unit: 'W', color: '#5b9bff', smooth: 10 },
+  { key: 'hr', label: t`心率`, unit: 'bpm', color: '#e24b4a', smooth: 3 },
+  { key: 'speed', label: t`速度`, color: '#378add', smooth: 3 }, // 单位与换算系数随公制/英制在绘制时确定
 ];
 
 function smooth(v, win) {
@@ -23,10 +25,12 @@ const fmtMin = (s) => `${Math.floor(s / 60)}′`;
 
 export function drawRideChart(canvas, samples, ftp, { wbal = null } = {}) {
   const lanes = LANES.map((l) => {
-    const raw = samples.map((s) => (s[l.key] > 0 ? s[l.key] * (l.scale || 1) : l.key === 'hr' ? null : 0));
+    const scale = l.key === 'speed' ? speedVal(3.6) : 1; // 记录点速度为 m/s
+    const unit = l.key === 'speed' ? speedUnit() : l.unit;
+    const raw = samples.map((s) => (s[l.key] > 0 ? s[l.key] * scale : l.key === 'hr' ? null : 0));
     const v = smooth(raw, l.smooth);
     const max = Math.max(0, ...v.filter((x) => x != null));
-    return { ...l, v, max };
+    return { ...l, unit, v, max };
   }).filter((l) => l.max > 0);
   if (wbal) lanes.push({ key: 'wbal', label: 'W′bal', unit: 'kJ', color: '#ef9f27', v: wbal.series.map((j) => j / 1000), max: wbal.wPrimeJ / 1000, lo: Math.min(0, wbal.min / 1000) });
   const target = samples.some((s) => s.tw != null) ? samples.map((s) => s.tw ?? null) : null;
@@ -40,7 +44,7 @@ export function drawRideChart(canvas, samples, ftp, { wbal = null } = {}) {
     c.setTransform(dpr, 0, 0, dpr, 0, 0);
     c.clearRect(0, 0, W, H);
     c.font = '500 10px "Inter Variable", "PingFang SC", sans-serif';
-    if (n < 2 || !lanes.length) { c.fillStyle = 'rgba(208,206,198,.6)'; c.fillText('数据太少，无法绘制曲线', 8, H / 2); return; }
+    if (n < 2 || !lanes.length) { c.fillStyle = 'rgba(208,206,198,.6)'; c.fillText(t`数据太少，无法绘制曲线`, 8, H / 2); return; }
     const pad = { l: 6, r: 6, t: 4, b: 16 }, gap = 6;
     const laneH = (H - pad.t - pad.b - gap * (lanes.length - 1)) / lanes.length;
     const X = (i) => pad.l + (i / (n - 1)) * (W - pad.l - pad.r);
@@ -76,7 +80,7 @@ export function drawRideChart(canvas, samples, ftp, { wbal = null } = {}) {
         l.v.forEach((x, i) => { if (x == null) { pen = false; return; } pen ? c.lineTo(X(i), Y(x)) : c.moveTo(X(i), Y(x)); pen = true; });
         c.stroke();
       }
-      const label = l.key === 'wbal' ? `W′bal 最低 ${Math.min(...l.v).toFixed(1)} / ${l.max.toFixed(1)} kJ` : `${l.label} 最高 ${Math.round(l.max)} ${l.unit}`;
+      const label = l.key === 'wbal' ? t`W′bal 最低 ${Math.min(...l.v).toFixed(1)} / ${l.max.toFixed(1)} kJ` : t`${l.label} 最高 ${Math.round(l.max)} ${l.unit}`;
       c.fillStyle = 'rgba(35,35,32,.82)'; // 标签垫底，避免压在曲线上看不清
       c.fillRect(pad.l, top, c.measureText(label).width + 10, 16);
       c.fillStyle = 'rgba(208,206,198,.9)';
@@ -85,15 +89,15 @@ export function drawRideChart(canvas, samples, ftp, { wbal = null } = {}) {
     // 时间轴
     c.fillStyle = 'rgba(208,206,198,.55)';
     const minStep = [1, 2, 5, 10, 15, 30, 60].find((m) => (m * 60 / n) * (W - pad.l - pad.r) >= 40) ?? 60;
-    for (let t = 0; t < n; t += minStep * 60) c.fillText(fmtMin(t), Math.min(X(t), W - 24), H - 4);
+    for (let sec = 0; sec < n; sec += minStep * 60) c.fillText(fmtMin(sec), Math.min(X(sec), W - 24), H - 4);
     if (hoverX != null) {
       const i = Math.max(0, Math.min(n - 1, Math.round(((hoverX - pad.l) / (W - pad.l - pad.r)) * (n - 1))));
       c.strokeStyle = 'rgba(255,255,255,.6)'; c.lineWidth = 1;
       c.beginPath(); c.moveTo(Math.round(X(i)) + 0.5, pad.t); c.lineTo(Math.round(X(i)) + 0.5, H - pad.b); c.stroke();
       const s = samples[i];
-      const tgt = s.tw != null ? ` (目标 ${s.tw})` : '';
+      const tgt = s.tw != null ? t` (目标 ${s.tw})` : '';
       const wb = wbal ? ` · W′ ${(wbal.series[i] / 1000).toFixed(1)} kJ` : '';
-      const txt = `${Math.floor(s.t / 60)}:${String(s.t % 60).padStart(2, '0')}  ${Math.round(s.power || 0)} W${tgt}${s.hr ? ` · ${s.hr} bpm` : ''} · ${((s.speed || 0) * 3.6).toFixed(1)} km/h${wb}`;
+      const txt = `${Math.floor(s.t / 60)}:${String(s.t % 60).padStart(2, '0')}  ${Math.round(s.power || 0)} W${tgt}${s.hr ? ` · ${s.hr} bpm` : ''} · ${fmtSpeed((s.speed || 0) * 3.6)} ${speedUnit()}${wb}`;
       const tw = c.measureText(txt).width + 10, tx = Math.min(Math.max(X(i) - tw / 2, 0), W - tw);
       c.fillStyle = 'rgba(17,19,17,.85)'; c.fillRect(tx, H - pad.b - 16, tw, 15);
       c.fillStyle = '#f1efe8'; c.fillText(txt, tx + 5, H - pad.b - 5);
@@ -107,7 +111,7 @@ export function drawRideChart(canvas, samples, ftp, { wbal = null } = {}) {
 const fmtDur = (s) => (s < 60 ? `${s}s` : s < 3600 ? `${Math.round(s / 60)}m` : `${+(s / 3600).toFixed(1)}h`);
 
 /** 功率曲线：对数时间轴，可选历史最佳曲线叠层对比，悬停显示该时长的最佳均功 */
-export function drawPowerCurve(canvas, curve, ftp, { compareCurve = null, compareLabel = '历史最佳', mainLabel = '本次' } = {}) {
+export function drawPowerCurve(canvas, curve, ftp, { compareCurve = null, compareLabel = t`历史最佳`, mainLabel = t`本次` } = {}) {
   const pts = (curve || []).filter((p) => p.watts != null);
   const cmpPts = (compareCurve || []).filter((p) => p.watts != null);
   const cmpBySec = new Map(cmpPts.map((p) => [p.sec, p.watts]));
@@ -120,7 +124,7 @@ export function drawPowerCurve(canvas, curve, ftp, { compareCurve = null, compar
     c.setTransform(dpr, 0, 0, dpr, 0, 0);
     c.clearRect(0, 0, W, H);
     c.font = '500 10px "Inter Variable", "PingFang SC", sans-serif';
-    if (pts.length < 2) { c.fillStyle = 'rgba(208,206,198,.6)'; c.fillText('数据太少，无法绘制功率曲线', 8, H / 2); return; }
+    if (pts.length < 2) { c.fillStyle = 'rgba(208,206,198,.6)'; c.fillText(t`数据太少，无法绘制功率曲线`, 8, H / 2); return; }
     const pad = { l: 34, r: 8, t: 8, b: 16 };
     const minSec = Math.min(pts[0].sec, cmpPts[0]?.sec ?? pts[0].sec);
     const maxSec = Math.max(pts.at(-1).sec, cmpPts.at(-1)?.sec ?? pts.at(-1).sec);
@@ -149,7 +153,7 @@ export function drawPowerCurve(canvas, curve, ftp, { compareCurve = null, compar
     c.strokeStyle = '#5b9bff'; c.lineWidth = 2; c.beginPath();
     pts.forEach((p, i) => (i ? c.lineTo(X(p.sec), Y(p.watts)) : c.moveTo(X(p.sec), Y(p.watts))));
     c.stroke();
-    const legendTxt = cmpPts.length >= 2 ? `功率曲线（${mainLabel} / 虚线 ${compareLabel}）` : `功率曲线（${mainLabel}）`;
+    const legendTxt = cmpPts.length >= 2 ? t`功率曲线（${mainLabel} / 虚线 ${compareLabel}）` : t`功率曲线（${mainLabel}）`;
     c.fillStyle = 'rgba(35,35,32,.82)'; c.fillRect(pad.l, pad.t, c.measureText(legendTxt).width + 10, 16);
     c.fillStyle = 'rgba(208,206,198,.9)'; c.fillText(legendTxt, pad.l + 5, pad.t + 11);
     if (hoverX != null) {

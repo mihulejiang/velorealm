@@ -1,9 +1,15 @@
 // Pure helpers for the VeloRealm desktop shell: semver comparison, local VeloTrace discovery parsing,
 // and velorealm:// deep-link validation. Kept Electron-free so node:test can verify them directly.
 const path = require('node:path')
+const { L } = require('./lang')
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
-const RELEASES_API = 'https://api.github.com/repos/mihulejiang/velorealm/releases/latest'
+// The list endpoint, not /releases/latest: "latest" skips pre-releases, and every VeloRealm build so far is one,
+// so /latest answered 404 and the update check never found anything.
+const RELEASES_API = 'https://api.github.com/repos/mihulejiang/velorealm/releases?per_page=20'
+const RELEASE_DOWNLOAD_PREFIX = 'https://github.com/mihulejiang/velorealm/releases/download/'
+const RELEASE_PAGE_PREFIX = 'https://github.com/mihulejiang/velorealm/releases/'
+const MAX_INSTALLER_BYTES = 600 * 1024 * 1024
 
 function parseSemver(ver) {
   const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(String(ver || '').trim())
@@ -23,6 +29,42 @@ function compareVersions(a, b) {
   if (!pa.pre) return 1
   if (!pb.pre) return -1
   return pa.pre.localeCompare(pb.pre)
+}
+
+/** Newest published (non-draft) release in a GitHub releases list, pre-releases included; null if none parses. */
+function pickLatestRelease(list) {
+  let best = null
+  for (const r of Array.isArray(list) ? list : []) {
+    if (!r || r.draft) continue
+    const tag = String(r.tag_name || '').trim()
+    if (!parseSemver(tag)) continue
+    if (!best || compareVersions(tag, best.tag) > 0) {
+      const htmlUrl = typeof r.html_url === 'string' && r.html_url.startsWith(RELEASE_PAGE_PREFIX) ? r.html_url : null
+      best = { tag, htmlUrl, assets: Array.isArray(r.assets) ? r.assets : [] }
+    }
+  }
+  return best
+}
+
+/**
+ * The installer for this platform among a release's assets, or null. Only files served from this repository's
+ * release downloads are accepted, with a plain file name and a plausible size.
+ */
+function pickInstallerAsset(assets, platform = process.platform, arch = process.arch) {
+  const suffix = platform === 'darwin' ? `-macos-${arch === 'arm64' ? 'arm64' : 'x64'}.dmg`
+    : platform === 'win32' ? '-windows-x64-setup.exe' : null
+  if (!suffix) return null
+  for (const a of Array.isArray(assets) ? assets : []) {
+    const name = String(a?.name || '')
+    const url = String(a?.browser_download_url || '')
+    const size = Number(a?.size)
+    if (!/^VeloRealm-[0-9A-Za-z.-]+$/.test(name) || !name.endsWith(suffix)) continue
+    if (!url.startsWith(RELEASE_DOWNLOAD_PREFIX) || !url.endsWith(`/${name}`)) continue
+    if (!Number.isInteger(size) || size <= 0 || size > MAX_INSTALLER_BYTES) continue
+    const m = /^sha256:([0-9a-f]{64})$/i.exec(String(a?.digest || ''))
+    return { name, url, size, sha256: m ? m[1].toLowerCase() : null }
+  }
+  return null
 }
 
 /** Platform path to the shared VeloTrace runtime discovery file (read-only), matching backend/app/core/instance_registry.py. */
@@ -291,40 +333,54 @@ async function openVeloTraceWithFallback({ rawPath = '/', openExternal, detectVe
   }
 }
 
-const CHOOSER_ROLES = {
+// Built per call so the wording follows the current shell language.
+const chooserRoles = () => ({
   ftms: {
     role: 'ftms',
-    title: '选择骑行台',
-    emptyHint: '正在搜索附近的蓝牙 FTMS 骑行台…请确认骑行台已通电唤醒且未连接其他 App。',
+    title: L('选择骑行台', 'Choose a Trainer'),
+    emptyHint: L('正在搜索附近的蓝牙 FTMS 骑行台…请确认骑行台已通电唤醒且未连接其他 App。', 'Searching for nearby Bluetooth FTMS trainers… Make sure the trainer is powered on, awake, and not connected to another app.'),
   },
   hr: {
     role: 'hr',
-    title: '选择心率带',
-    emptyHint: '正在搜索附近的蓝牙心率带…请确认已佩戴并唤醒心率带。',
+    title: L('选择心率带', 'Choose an HR Monitor'),
+    emptyHint: L('正在搜索附近的蓝牙心率带…请确认已佩戴并唤醒心率带。', 'Searching for nearby Bluetooth HR monitors… Make sure the strap is on and awake.'),
   },
   pm: {
     role: 'pm',
-    title: '选择功率计',
-    emptyHint: '正在搜索附近的蓝牙功率计…请转动曲柄唤醒功率计。',
+    title: L('选择功率计', 'Choose a Power Meter'),
+    emptyHint: L('正在搜索附近的蓝牙功率计…请转动曲柄唤醒功率计。', 'Searching for nearby Bluetooth power meters… Spin the cranks to wake it.'),
   },
   csc: {
     role: 'csc',
-    title: '选择踏频/速度计',
-    emptyHint: '正在搜索附近的蓝牙踏频/速度计（CSC）…请转动曲柄或车轮唤醒传感器。',
+    title: L('选择踏频/速度计', 'Choose a Cadence/Speed Sensor'),
+    emptyHint: L('正在搜索附近的蓝牙踏频/速度计（CSC）…请转动曲柄或车轮唤醒传感器。', 'Searching for nearby Bluetooth cadence/speed sensors (CSC)… Spin the cranks or wheel to wake the sensor.'),
   },
-}
+})
+
+/** Static wording of the chooser window, sent along with the per-role title and hint. */
+const chooserLabels = () => ({
+  cancel: L('取消', 'Cancel'),
+  connect: L('连接', 'Connect'),
+  listLabel: L('附近蓝牙设备', 'Nearby Bluetooth devices'),
+  noDevices: L('尚未发现设备', 'No devices found yet'),
+  unnamed: L('未命名设备', 'Unnamed device'),
+  found: L('发现 {n} 台设备，仍在继续搜索。选中后点击“连接”，或双击直接连接。', 'Found {n} device(s), still searching. Select one and click Connect, or double-click to connect.'),
+})
 
 function getBluetoothChooserMeta(role) {
   const key = String(role || '').toLowerCase()
-  return CHOOSER_ROLES[key] || {
+  const meta = chooserRoles()[key] || {
     role: '',
-    title: '选择蓝牙设备',
-    emptyHint: '正在搜索附近的设备…请确认设备已唤醒且没有连接到其他 App。',
+    title: L('选择蓝牙设备', 'Choose a Bluetooth Device'),
+    emptyHint: L('正在搜索附近的设备…请确认设备已唤醒且没有连接到其他 App。', 'Searching for nearby devices… Make sure the device is awake and not connected to another app.'),
   }
+  return { ...meta, labels: chooserLabels() }
 }
 
 module.exports = {
   RELEASES_API,
+  pickLatestRelease,
+  pickInstallerAsset,
   SAFE_ID_RE,
   parseLoopbackHttpUrl,
   compareVersions,

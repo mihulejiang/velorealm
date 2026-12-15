@@ -2,7 +2,9 @@
  {
   "id": "jietaisi",
   "name": "戒台寺爬坡",
+  "name_en": "Jietai Temple Climb",
   "region": "北京市门头沟区",
+  "region_en": "Mentougou, Beijing",
   "type": "climb",
   "length_m": 6698.8,
   "gain_m": 240.1,
@@ -11,7 +13,9 @@
  {
   "id": "miaofengshan",
   "name": "妙峰山爬坡",
+  "name_en": "Miaofeng Mountain Climb",
   "region": "北京市门头沟区",
+  "region_en": "Mentougou, Beijing",
   "type": "climb",
   "length_m": 19980.9,
   "gain_m": 832.1,
@@ -20,7 +24,9 @@
  {
   "id": "shisanling",
   "name": "十三陵水库环湖",
+  "name_en": "Ming Tombs Reservoir Loop",
   "region": "北京市昌平区",
+  "region_en": "Changping, Beijing",
   "type": "loop",
   "length_m": 12143.6,
   "gain_m": 141.6,

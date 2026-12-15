@@ -5,7 +5,10 @@ const connect = document.getElementById('connect')
 const hint = document.getElementById('hint')
 const titleEl = document.getElementById('title')
 let selected = null
-let emptyHint = '正在搜索附近的设备…请确认设备已唤醒且没有连接到其他 App。'
+let emptyHint = hint.textContent
+// Wording arrives from the shell with the meta message; the Chinese defaults match chooser.html.
+let labels = { noDevices: '尚未发现设备', unnamed: '未命名设备', found: '发现 {n} 台设备，仍在继续搜索。选中后点击“连接”，或双击直接连接。' }
+let latestDevices = []
 let latestCount = 0
 const itemById = new Map()
 
@@ -25,7 +28,7 @@ function createDeviceItem(device) {
   item.setAttribute('aria-selected', 'false')
   const name = document.createElement('span')
   name.className = 'name'
-  name.textContent = device.deviceName || '未命名设备'
+  name.textContent = device.deviceName || labels.unnamed
   const id = document.createElement('span')
   id.className = 'id'
   id.textContent = device.deviceId
@@ -49,7 +52,7 @@ function render(devices) {
     selected = null
     const empty = document.createElement('li')
     empty.className = 'empty'
-    empty.textContent = '尚未发现设备'
+    empty.textContent = labels.noDevices
     list.replaceChildren(empty)
   } else {
     const emptyEl = list.querySelector('.empty')
@@ -64,7 +67,7 @@ function render(devices) {
         list.append(item)
       } else {
         const nameEl = item.querySelector('.name')
-        const nextName = device.deviceName || '未命名设备'
+        const nextName = device.deviceName || labels.unnamed
         if (nameEl && nameEl.textContent !== nextName) nameEl.textContent = nextName
       }
     }
@@ -79,13 +82,20 @@ function render(devices) {
   syncSelection()
   list.scrollTop = scrollTop
   latestCount = devices.length
-  hint.textContent = devices.length
-    ? `发现 ${devices.length} 台设备，仍在继续搜索。选中后点击“连接”，或双击直接连接。`
-    : emptyHint
+  latestDevices = devices
+  hint.textContent = devices.length ? labels.found.replace('{n}', devices.length) : emptyHint
 }
 
 window.chooser.onMeta?.((meta) => {
   if (!meta) return
+  if (meta.labels) {
+    labels = { ...labels, ...meta.labels }
+    if (meta.labels.cancel) document.getElementById('cancel').textContent = meta.labels.cancel
+    if (meta.labels.connect) connect.textContent = meta.labels.connect
+    if (meta.labels.listLabel) list.setAttribute('aria-label', meta.labels.listLabel)
+    const emptyEl = list.querySelector('.empty')
+    if (emptyEl) emptyEl.textContent = labels.noDevices
+  }
   if (meta.title) {
     document.title = meta.title
     if (titleEl) titleEl.textContent = meta.title
@@ -94,6 +104,7 @@ window.chooser.onMeta?.((meta) => {
     emptyHint = meta.emptyHint
     if (latestCount === 0) hint.textContent = emptyHint
   }
+  if (latestCount > 0) render(latestDevices)
 })
 window.chooser.onDevices(render)
 connect.addEventListener('click', () => selected && window.chooser.select(selected))

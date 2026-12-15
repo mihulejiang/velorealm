@@ -42,7 +42,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for f in app/js/*.js app/test/*.mjs desktop/electron/*.js desktop/electron/test/*.js; do
+          for f in app/js/*.js app/js/i18n/*.js app/test/*.mjs desktop/electron/*.js desktop/electron/test/*.js; do
             node --check "$f"
           done
 

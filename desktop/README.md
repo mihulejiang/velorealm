@@ -26,7 +26,8 @@ python3 desktop/build.py                                                        
 | 蓝牙配对 | Windows / Linux 上的“确认”“核对 PIN”配对用系统对话框；需要输入 PIN 的设备暂不支持 | 骑行台和心率带通常无需配对 |
 | macOS 打包配置 | `build.py` 写入中文蓝牙说明、`LSApplicationCategoryType`（健康健身）、`LSMinimumSystemVersion`（`14.0`）、`velorealm://` URL Scheme，并移除未使用的相机/麦克风权限描述 | 对齐 Velo 套件规范并避免触发无关权限声明 |
 | 后台运行与防息屏 | `backgroundThrottling: false` + 主进程 `powerSaveBlocker`（骑行中通过 preload IPC 开启 `prevent-display-sleep`） | 骑行物理和坡度指令跑在 100 ms 定时器上，窗口被遮挡或最小化时避免 Chromium 节流和系统息屏 |
-| 菜单与防误操作 | 按系统语言提供中/英文菜单，含“打开数据目录”“检查更新…”（查询 GitHub Releases）；骑行进行中对 `Cmd+R` / `Cmd+W` / `Cmd+Q` 弹窗确认 | 防止骑行中途误触刷新或关闭 |
+| 菜单与防误操作 | 菜单、对话框、联动报错和蓝牙选择窗口提供中/英文：启动时按系统语言，之后跟随应用内“设置 → 语言”；骑行进行中对 `Cmd+R` / `Cmd+W` / `Cmd+Q` 弹窗确认 | 防止骑行中途误触刷新或关闭 |
+| 检查更新 | 读取 GitHub 发布列表（含预发布版）取最高版本；发现新版后可直接把本平台安装包下载到“下载”文件夹并打开，校验大小与 GitHub 提供的 SHA-256。不做原地替换 | 构建只有 ad-hoc 签名，系统自带的自动更新器不接受；早先查询的“最新正式版”接口会跳过预发布版，一直返回 404 |
 | 权限 | 默认全部拒绝，只放行 `screen-wake-lock` 与 `clipboard-sanitized-write` | 页面只加载本地内容，剪贴板用于复制 AI 分析与课表文本 |
 | 套件联动 | 注册 `velorealm://` 协议；通过只读检测本机 `Velo/instances/velotrace.json`（仅允许 loopback HTTP）支持完赛后一键同步 FIT 到运行中的 VeloTrace | 与网页版完全解耦，网页版无依赖变化 |
 | 外部链接 | 地图署名等 http(s) 链接交给系统浏览器 | 窗口只显示 `app://velorealm` |
