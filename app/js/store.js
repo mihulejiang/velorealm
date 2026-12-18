@@ -150,6 +150,7 @@ const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const WORKOUT_KINDS = new Set(['fixed', 'range', 'ramp', 'free']);
 const BASEMAP_IDS = new Set(['satellite', 'topo', 'dark']);
 const CAMERA_MODES = new Set(['first-person', 'chase', 'overhead', 'free']);
+const VIEW_MODES = new Set(['map', 'scene3d']);
 const PACER_MODES = new Set(['off', 'pb', 'wkg']);
 const CONTROL_MODES = new Set(['sim', 'erg', 'res']);
 
@@ -244,6 +245,7 @@ function sanitizeSettings(raw) {
   bool('terrain');
   if (typeof raw.basemap === 'string' && BASEMAP_IDS.has(raw.basemap)) out.basemap = raw.basemap;
   if (typeof raw.camera === 'string' && CAMERA_MODES.has(raw.camera)) out.camera = raw.camera;
+  if (typeof raw.view === 'string' && VIEW_MODES.has(raw.view)) out.view = raw.view;
   if (typeof raw.pacerMode === 'string' && PACER_MODES.has(raw.pacerMode)) out.pacerMode = raw.pacerMode;
   num('pacerWkg', 0.5, 8);
   if (typeof raw.controlMode === 'string' && CONTROL_MODES.has(raw.controlMode)) out.controlMode = raw.controlMode;

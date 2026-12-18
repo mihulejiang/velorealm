@@ -513,7 +513,8 @@ export default {
   // 快捷键帮助
   '开始 / 暂停骑行': 'Start / pause ride',
   '手动记圈（Lap）': 'Mark a lap',
-  '切换镜头视角': 'Switch camera view',
+  '切换地图 / 实景': 'Toggle map / 3D world',
+  '切换地图镜头': 'Switch map camera',
   '骑行台难度 / 阻力 / 手动 ERG': 'Trainer difficulty / resistance / manual ERG',
   '微调阻力 / 手动 ERG': 'Fine-tune resistance / manual ERG',
   '训练课表强度 ±1%': 'Workout intensity ±1%',
@@ -576,4 +577,12 @@ export default {
   '删除记录': 'Delete ride',
   '删除骑行记录失败：{0}': 'Couldn’t delete the ride: {0}',
   '已删除骑行记录：{0} {1}': 'Ride deleted: {0} {1}',
+  // 3D 实景
+  '3D 实景已生成：{0} 个近景地形块，卫星影像 z{1}，{2} 棵树，{3} 栋建筑，用时 {4} s': '3D world ready: {0} near-field terrain chunks, satellite imagery z{1}, {2} trees, {3} buildings, {4} s',
+  '3D 实景建筑与道路来源：{0}': '3D world buildings and roads from: {0}',
+  '3D 实景帧率偏低（约 {0} fps），已降低画质到第 {1} 档': '3D world running slowly (about {0} fps); quality lowered to level {1}',
+  'OSM 建筑与道路加载失败，3D 实景中暂不显示：{0}': 'Could not load OSM buildings and roads; they are not shown in the 3D world: {0}',
+  '正在生成 3D 实景…': 'Building 3D world…',
+  '3D 实景生成失败：{0}': '3D world failed: {0}',
+  '3D 实景生成失败，已切回地图': '3D world failed; switched back to the map',
 };

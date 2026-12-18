@@ -200,4 +200,14 @@ export default {
   // fit.js：FIT 导出
   '本地消息编号用尽': 'Ran out of FIT local message numbers',
   '没有记录点': 'No recorded data points',
+  // scene3d.js：3D 实景生成
+  '正在下载地形与卫星影像 {0}/{1}…': 'Downloading terrain and satellite imagery {0}/{1}…',
+  '地形瓦片下载失败 {0}/{1}，请检查网络': 'Failed to download {0}/{1} terrain tiles. Check your network',
+  '正在生成 3D 场景…': 'Building 3D scene…',
+  '正在按卫星影像种树…': 'Planting trees from satellite imagery…',
+  '正在生成近景地形 {0}/{1}…': 'Building near-field terrain {0}/{1}…',
+  '正在下载路线两侧高清影像 {0}/{1}…': 'Downloading high-res imagery along the route {0}/{1}…',
+  '正在铺设路面与护栏…': 'Laying road surface and guardrails…',
+  '随包 OSM（{0}）': 'bundled OSM ({0})',
+  'OSM 本地缓存': 'local OSM cache',
 };

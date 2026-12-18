@@ -75,6 +75,10 @@ def stage_content(dest: Path) -> None:
             if not source.is_file():
                 raise SystemExit(f"路线 {entry['id']} 缺少 {source.name}")
             shutil.copy2(source, target / name)
+        # 3D 实景用的 OSM 建筑与道路（可选；缺少时运行时在线查询）
+        osm3d = route_dir / "osm3d.json"
+        if osm3d.is_file():
+            shutil.copy2(osm3d, target / osm3d.name)
     print(f"+ 网页应用与 {len(index)} 条路线已复制到 {dest}", flush=True)
 
 

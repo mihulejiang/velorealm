@@ -8,6 +8,8 @@
 <title>VeloRealm · 虚拟骑行</title>
 <link rel="stylesheet" href="vendor/maplibre/maplibre-gl.css">
 <link rel="stylesheet" href="style.css?v=4">
+<!-- 3D 实景依赖的裸模块名解析到随包库（见 vendor/README.md），须在任何模块脚本之前 -->
+<script type="importmap">{"imports":{"three":"./vendor/three/three.module.js","postprocessing":"./vendor/postprocessing/index.js","three/examples/jsm/postprocessing/Pass.js":"./vendor/three/addons/postprocessing/Pass.js"}}</script>
 </head>
 <body>
 <!-- 液态玻璃折射滤镜（对标 VeloTrace LiquidGlassDefs；仅 Chromium 生效） -->
@@ -18,6 +20,7 @@
   </filter>
 </svg>
 <div id="map"></div>
+<div id="scene3d" hidden><div class="scene3d-attr">© Esri, Maxar · © OpenStreetMap contributors · DEM: Mapzen Terrarium</div></div>
 <div class="vignette"></div>
 
 <!-- 顶部左：品牌、路线、设备 -->
@@ -41,6 +44,10 @@
 
 <!-- 顶部右：地图与设置 -->
 <nav class="toolbar right glass glass-liquid" aria-label="视图与工具">
+  <div class="segmented" id="viewModes" role="radiogroup" aria-label="画面">
+    <button data-view="map" role="radio" aria-checked="true" title="地图：卫星影像贴地形，可选第一人称、跟随、俯视、自由镜头（V 切换）"><span data-icon="globe"></span><span class="lbl">地图</span></button>
+    <button data-view="scene3d" role="radio" aria-checked="false" title="3D 实景：按真实地形、卫星影像与 OSM 生成的第三人称场景（拖动环绕，滚轮远近，双击复位；V 切换）"><span data-icon="box"></span><span class="lbl">实景</span></button>
+  </div>
   <div class="segmented" id="camModes" role="radiogroup" aria-label="镜头">
     <button data-mode="first-person" role="radio" aria-checked="false" title="第一人称贴地视角（74° 前瞻）"><span data-icon="eye"></span><span class="lbl">第一人称</span></button>
     <button data-mode="chase" role="radio" aria-checked="true" title="跟随骑手（3D 追尾）"><span data-icon="video"></span><span class="lbl">跟随</span></button>
@@ -123,7 +130,9 @@
   <div><div class="eyebrow" id="segName"></div><div class="seg-main" id="segMain"></div></div>
 </div>
 
-<!-- 左：输出指标 -->
+<!-- 右侧数据栏：输出指标在上，坡度与骑行台控制在下（窄屏并排一行） -->
+<div class="hud-col" id="hudCol">
+<!-- 输出指标 -->
 <section class="card metrics glass" id="metrics">
   <div class="card-head">
     <span class="eyebrow">功率</span>
@@ -176,7 +185,7 @@
   </div>
 </section>
 
-<!-- 右：坡度与骑行台控制 -->
+<!-- 坡度与骑行台控制 -->
 <section class="card grade glass" id="gradeCard">
   <div class="card-head">
     <span class="eyebrow">坡度</span>
@@ -207,6 +216,7 @@
     <div class="ghost-row" id="ghostRow" title="与领骑员/个人最好同一位置的用时差"><span class="eyebrow"><span data-icon="ghost" data-size="12"></span><span id="ghostLbl">对比最好</span></span><span><b id="ghostGap">--</b></span></div>
   </div>
 </section>
+</div>
 
 <!-- 底部：剖面与控制 -->
 <footer class="dock glass">
