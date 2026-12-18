@@ -64,12 +64,15 @@ const settings = { difficulty: 50, descent: 100, riderKg: 70, bikeKg: 8, ftp: 20
   audioVolume: 70, voice: false, advHud: true,
   pacerMode: storedSettings.pacerMode ?? (storedSettings.ghost === false ? 'off' : 'pb'),
   pacerWkg: 2.5, controlMode: 'sim', resistancePct: 30, ergManualWatts: 150, devices: {},
-  laps: {}, workout: '', routeId: null, basemap: 'satellite', terrain: true, camera: 'chase',
+  laps: {}, workout: '', routeId: null, basemap: 'satellite', terrain: true, camera: 'chase', view: 'map',
   ftpHistory: [], lthr: null, maxHr: null, restHr: null, wPrimeKj: null,
   ...storedSettings };
 if (!['off', 'pb', 'wkg'].includes(settings.pacerMode)) settings.pacerMode = settings.ghost === false ? 'off' : 'pb';
 if (!['sim', 'erg', 'res'].includes(settings.controlMode)) settings.controlMode = 'sim';
+// 3D 实景曾是镜头之一（开发版），现为独立的“地图 / 实景”画面开关；镜头只管地图
+if (settings.camera === 'scene3d') { settings.camera = 'chase'; settings.view = 'scene3d'; }
 if (!['first-person', 'chase', 'overhead', 'free'].includes(settings.camera)) settings.camera = 'chase';
+if (!['map', 'scene3d'].includes(settings.view)) settings.view = 'map';
 if (!settings.devices || typeof settings.devices !== 'object') settings.devices = {};
 if (!UNIT_SYSTEMS.includes(settings.units)) settings.units = defaultUnits();
 setUnits(settings.units);
@@ -629,15 +632,155 @@ rideMap.addEventListener('mode', (e) => {
   if (e.detail.byUser && state.ride?.started) toast(t`已切换到自由浏览，点“跟随”回到骑手`, 'warn', 2600);
 });
 document.querySelectorAll('#camModes button').forEach((b) => b.addEventListener('click', () => setCamera(b.dataset.mode)));
+/** 地图镜头；在实景里点镜头按钮（或按 1–4）即切回地图并用该镜头 */
 function setCamera(mode) {
   if (mode !== 'free') { settings.camera = mode; saveSettings(); }
+  if (settings.view !== 'map') { settings.view = 'map'; saveSettings(); }
+  deactivateScene3d();
   rideMap.setMode(mode);
   if (mode === 'free' && !state.ride?.started) rideMap.overview(700);
+}
+
+// ---------- 画面：地图 / 实景 ----------
+// 两者互不影响：实景期间地图保持原镜头，切回即用；实景生成后保留，同一路线来回切换不重新生成，视角也保留。
+function markView(view) {
+  document.querySelectorAll('#viewModes button').forEach((b) => {
+    const active = b.dataset.view === view;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-checked', active ? 'true' : 'false');
+  });
+  // 镜头、3D 地形、底图只作用于地图：实景下变淡；点它们会切回地图再生效
+  for (const el of [$('camModes'), $('btn3d'), $('btnBasemap')]) el.classList.toggle('dim', view !== 'map');
+}
+function setView(view) {
+  settings.view = view; saveSettings();
+  if (view === 'scene3d') activateScene3d();
+  else deactivateScene3d();
+}
+document.querySelectorAll('#viewModes button').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view)));
+markView('map'); // 打开应用时先显示地图；骑行开始或恢复时再按设置进入实景
+
+// 顶栏左右两段在同一行放不下时逐级收紧：地图镜头只留图标 → 左侧设备与路线库只留图标 → 画面开关只留图标 → 右栏换到第二行。
+// 按实测宽度判断（中英文文案长度不同），窄屏（≤760 px）由 CSS 固定分两行。
+const TOOLBAR_FIT = ['fit-cam', 'fit-dev', 'fit-view', 'bars-stacked'];
+function fitToolbars() {
+  const cls = document.body.classList;
+  cls.remove(...TOOLBAR_FIT);
+  if (matchMedia('(max-width: 760px)').matches) return;
+  const left = document.querySelector('.toolbar.left'), right = document.querySelector('.toolbar.right');
+  const fits = () => right.getBoundingClientRect().left - left.getBoundingClientRect().right >= 12;
+  for (const c of TOOLBAR_FIT) { if (fits()) break; cls.add(c); }
+}
+let fitQueued = false;
+// 合并同一轮里的多次触发；不用 requestAnimationFrame（窗口在后台时会暂停，回到前台前顶栏一直是旧状态）
+const queueFit = () => { if (fitQueued) return; fitQueued = true; queueMicrotask(() => { fitQueued = false; fitToolbars(); }); };
+new ResizeObserver(queueFit).observe(document.documentElement); // 比 resize 事件可靠（缩放、全屏、窗口吸附都能收到）
+matchMedia('(max-width: 760px)').addEventListener('change', queueFit); // 跨过窄屏断点时样式比尺寸回调晚生效，再算一次
+new MutationObserver(queueFit).observe(document.querySelector('.toolbar.left'), { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['hidden'] });
+document.fonts?.ready.then(queueFit);
+queueFit();
+
+// 右侧数据栏：两张卡片竖排放不下时并成两列（仍在右侧）；窄屏由 CSS 在顶部并排
+let hudInset = { top: 0, right: 0, bottom: 0 };
+function fitHud() {
+  const col = $('hudCol'), cls = document.body.classList;
+  cls.remove('hud-wide');
+  const narrow = matchMedia('(max-width: 760px)').matches;
+  if (!narrow && col.scrollHeight > col.clientHeight + 1) cls.add('hud-wide');
+  // 地图与实景的画面中心避开右侧数据栏。窄屏数据栏在顶部、与底栏之间只剩约 1/5 屏高，
+  // 把骑手挪进去反而被提示条和底栏挡住（2026-12-16 实测），因此窄屏不偏移
+  hudInset = narrow ? { top: 0, right: 0, bottom: 0 } : { top: 0, right: Math.round(innerWidth - col.getBoundingClientRect().left), bottom: 0 };
+  rideMap.setViewInset(hudInset);
+  scene3dState.scene?.setViewInset(hudInset);
+}
+let hudQueued = false;
+const queueHud = () => { if (hudQueued) return; hudQueued = true; queueMicrotask(() => { hudQueued = false; fitHud(); }); };
+{
+  const ro = new ResizeObserver(queueHud);
+  ro.observe(document.documentElement);
+  // 窄屏提示与数据卡共用整行，按实际换行高度让位。
+  new ResizeObserver(([entry]) => {
+    const h = Math.ceil(entry.contentRect.height);
+    document.body.style.setProperty('--status-offset', h ? h + 8 + 'px' : '0px');
+  }).observe(document.querySelector('.status-stack'));
+  for (const c of document.querySelectorAll('#hudCol .card')) ro.observe(c); // 卡片展开、收起、出现控功控件时
+  matchMedia('(max-width: 760px)').addEventListener('change', queueHud);
+  document.fonts?.ready.then(queueHud);
+  queueHud();
+}
+/** 骑行开始、恢复时按设置还原画面与镜头 */
+function restoreView() {
+  if (settings.view === 'scene3d') { rideMap.setMode(settings.camera); activateScene3d(); } else setCamera(settings.camera);
+}
+
+// ---------- 3D 实景（L1）：按真实地图程序化生成的第三人称场景，按需加载 Three.js ----------
+const scene3dState = { active: false, scene: null, routeBuilt: null, building: null };
+async function ensureScene3d() {
+  if (scene3dState.scene) return scene3dState.scene;
+  const { Scene3D } = await import('./scene3d.js');
+  if (scene3dState.scene) return scene3dState.scene;
+  const sc = new Scene3D($('scene3d'));
+  sc.setViewInset(hudInset);
+  sc.addEventListener('progress', (e) => setLoading('scene3d', e.detail.text, 60000));
+  sc.addEventListener('ready', (e) => {
+    const d = e.detail;
+    setLoading('scene3d', null);
+    syncScene3dVisibility();
+    log('info', t`3D 实景已生成：${d.chunks} 个近景地形块，卫星影像 z${d.satZoom}，${d.trees} 棵树，${d.buildings} 栋建筑，用时 ${(d.ms / 1000).toFixed(1)} s`);
+    if (d.osmSource) log('info', t`3D 实景建筑与道路来源：${d.osmSource}`);
+    else log('warn', t`OSM 建筑与道路加载失败，3D 实景中暂不显示：${d.osmError}`);
+  });
+  sc.addEventListener('quality', (e) => log('info', t`3D 实景帧率偏低（约 ${e.detail.fps} fps），已降低画质到第 ${e.detail.level} 档`));
+  scene3dState.scene = sc;
+  return sc;
+}
+async function buildScene3d() {
+  const route = state.route;
+  if (!route || scene3dState.routeBuilt === route) return;
+  scene3dState.routeBuilt = route;
+  setLoading('scene3d', t`正在生成 3D 实景…`, 60000);
+  try {
+    const sc = await ensureScene3d();
+    if (scene3dState.routeBuilt !== route) return;
+    const job = sc.setRoute(route); // 同步清空旧场景
+    syncScene3dVisibility(); // 生成期间继续显示地图与进度，不露出空白天空
+    await job;
+  } catch (e) {
+    if (scene3dState.routeBuilt !== route) return;
+    scene3dState.routeBuilt = null;
+    setLoading('scene3d', null);
+    log('err', t`3D 实景生成失败：${e.message}`);
+    toast(t`3D 实景生成失败，已切回地图`, 'warn', 3200);
+    setView('map');
+  }
+}
+function activateScene3d() {
+  if (scene3dState.active) return;
+  scene3dState.active = true;
+  markView('scene3d');
+  scene3dState.scene?.snapCamera(); // 隔了一段距离再回来，镜头直接就位不要转过来、飞过来
+  syncScene3dVisibility();
+  buildScene3d();
+}
+/** 只有实景生成完毕才盖住地图；生成中、失败时仍显示地图 */
+function syncScene3dVisibility() {
+  const show = scene3dState.active && !!scene3dState.scene?.ready;
+  if ($('scene3d').hidden === !show) return;
+  $('scene3d').hidden = !show;
+  $('map').classList.toggle('behind-scene', show);
+  if (!show) rideMap.resize();
+}
+function deactivateScene3d() {
+  if (!scene3dState.active) return;
+  scene3dState.active = false;
+  markView('map');
+  syncScene3dVisibility();
 }
 
 $('btn3d').classList.toggle('on', settings.terrain);
 $('btn3d').setAttribute('aria-pressed', settings.terrain ? 'true' : 'false');
 $('btn3d').onclick = () => {
+  if (settings.view !== 'map') setView('map');
   settings.terrain = !settings.terrain; saveSettings();
   rideMap.setTerrain(settings.terrain);
   $('btn3d').classList.toggle('on', settings.terrain);
@@ -658,6 +801,7 @@ $('basemapMenu').addEventListener('click', (e) => {
   const id = e.target.closest('[data-basemap]')?.dataset.basemap;
   if (!id) return;
   settings.basemap = id; saveSettings(); markBasemap();
+  if (settings.view !== 'map') setView('map');
   rideMap.setBasemap(id);
   closeMenus();
 });
@@ -718,13 +862,24 @@ async function loadIndex({ load = true } = {}) {
       });
       if (!ok) { sel.value = state.entry.id; return; }
     }
-    settings.routeId = nextId; saveSettings(); loadRoute(list.find((r) => r.id === nextId));
+    settings.routeId = nextId; saveSettings();
+    try {
+      await loadRoute(list.find((r) => r.id === nextId));
+    } catch (e) {
+      if (settings.routeId !== nextId) return;
+      sel.value = settings.routeId = state.entry?.id || '';
+      saveSettings();
+      log('err', t`加载路线失败：${e.message}`);
+      toast(t`加载路线失败：${e.message}`, 'err', 5000);
+    }
   };
   if (load) await loadRoute(list.find((r) => r.id === sel.value));
 }
 
+let routeLoadId = 0;
 async function loadRoute(entry) {
-  if (state.finishSave) { showFinishSave(); return; }
+  if (state.finishSave) { showFinishSave(); return false; }
+  const id = ++routeLoadId;
   setLoading('route', t`正在加载路线「${entry.name}」…`);
   try {
     const json = entry.imported
@@ -734,14 +889,19 @@ async function loadRoute(entry) {
           state.presetRouteCache.set(entry.id, j);
           return j;
         })());
+    if (id !== routeLoadId) return false; // 较慢的旧请求只填充缓存，不覆盖新选择
     $('btnDelRoute').hidden = !entry.imported;
     $('btnRenameRoute').hidden = !entry.imported;
     $('btnReverseRoute').hidden = !entry.imported;
     state.entry = entry;
     state.baseJson = json;
     await applyRoute();
+    return id === routeLoadId;
+  } catch (e) {
+    if (id !== routeLoadId) return false;
+    throw e;
   } finally {
-    setLoading('route', null);
+    if (id === routeLoadId) setLoading('route', null);
   }
 }
 
@@ -756,12 +916,15 @@ async function applyRoute() {
   const cg = [0];
   for (let i = 1; i < state.route.ele.length; i++) cg.push(cg[i - 1] + Math.max(0, state.route.ele[i] - state.route.ele[i - 1]));
   state.cumGain = cg;
-  profile.setRoute(state.route);
+  const route = state.route;
+  profile.setRoute(route);
   try {
-    await rideMap.setRoute(state.route);
+    await rideMap.setRoute(route);
   } catch (e) {
     log('err', t`地图加载路线失败（离线或 WebGL 不可用）：${e.message}`);
   }
+  if (state.route !== route) return;
+  if (scene3dState.active) buildScene3d();
   resetRide();
   await loadBests();
 }
@@ -1569,7 +1732,7 @@ setInterval(() => {
     state.startShown = true;
     state.lastHudAt = 0;
     showDialog(null);
-    setCamera(settings.camera);
+    restoreView();
     keepAwake(true);
     syncControls();
     updateReadyBanner();
@@ -1592,10 +1755,26 @@ function frame(now) {
   lastFrame = now;
   const ride = state.ride, route = state.route;
   if (ride && route) {
-    // 两次物理步之间按当前速度外推，镜头与标记逐帧连续移动
-    const lead = ride.finished || state.paused || ride.autoPaused ? 0 : Math.min(ride.speed * (now - state.lastPhysicsAt) / 1000, ride.speed * 0.2);
+    // 两次物理步之间按当前速度外推，镜头与标记逐帧连续移动；暂停、自动暂停、未出发或已完赛时停止踩踏与轮转动画
+    const active = ride.started && !ride.finished && !state.paused && !ride.autoPaused;
+    const leadSec = active ? Math.min((now - state.lastPhysicsAt) / 1000, 0.2) : 0;
+    const lead = ride.speed * leadSec;
     const d = (ride.continueAfterEnd || ride.extended) ? ride.dist + lead : Math.min(route.length, ride.dist + lead);
-    rideMap.frame(d, dt);
+    const g = state.ghost;
+    const ghostOn = !!g && ride.started && !ride.finished;
+    const ghostD = ghostOn ? Math.min(route.length, g.distAt(ride.elapsed + leadSec)) : null;
+    rideMap.setGhost(ghostD);
+    scene3dState.scene?.setGhost(ghostD);
+    profile.setGhost(ghostD);
+    const pNow = route.atTrack(d);
+    if (scene3dState.active && scene3dState.scene?.ready) {
+      scene3dState.scene.frame(d, dt, {
+        speed: active ? ride.speed : 0,
+        cadence: active ? (ride.input?.cadence || 0) : 0,
+        grade: (pNow.grade || 0) / 100,
+        moving: active,
+      });
+    } else rideMap.frame(d, dt);
     profile.setDist(d);
     profile.draw();
     render(d, now);
@@ -1744,8 +1923,6 @@ function render(d, now) {
 function renderGhost(d) {
   const ride = state.ride, g = state.ghost;
   const on = !!g && ride.started && !ride.finished;
-  rideMap.setGhost(on ? Math.min(state.route.length, g.distAt(ride.elapsed)) : null);
-  profile.setGhost(on ? Math.min(state.route.length, g.distAt(ride.elapsed)) : null);
   $('ghostRow').classList.toggle('show', on);
   if (!on) return;
   const gap = g.gap(d, ride.elapsed); // 正数落后
@@ -2073,8 +2250,8 @@ function handleDeepLink(rawUrl) {
       settings.routeId = entry.id;
       saveSettings();
       $('routeSel').value = entry.id;
-      loadRoute(entry).then(() => {
-        if (parsed.workoutId && findWorkout(parsed.workoutId, state.library)) {
+      loadRoute(entry).then((loaded) => {
+        if (loaded && parsed.workoutId && findWorkout(parsed.workoutId, state.library)) {
           selectWorkout(parsed.workoutId);
         }
       }).catch((e) => {
@@ -2204,7 +2381,7 @@ async function resumeSaved() {
   log('info', t`已恢复骑行：${fmtDistU(snap.dist, 2)}，用时 ${fmtTime(snap.elapsed)}`);
   state.paused = true;
   syncControls();
-  setCamera(settings.camera);
+  restoreView();
   keepAwake(true);
   const linked = !!state.trainer;
   showDialog(`<div class="dialog-ic"><span data-icon="pause" data-size="22"></span></div><h2>${t`已恢复，暂停中`}</h2>
@@ -2846,7 +3023,8 @@ const { onTrainerMachineStatus } = initSpindown({
 const SHORTCUT_ITEMS = [
   [t`开始 / 暂停骑行`, ['Space']],
   [t`手动记圈（Lap）`, ['L']],
-  [t`切换镜头视角`, ['1', '2', '3', '4']],
+  [t`切换地图 / 实景`, ['V']],
+  [t`切换地图镜头`, ['1', '2', '3', '4']],
   [t`骑行台难度 / 阻力 / 手动 ERG`, ['-', '=']],
   [t`微调阻力 / 手动 ERG`, [',', '.']],
   [t`训练课表强度 ±1%`, ['[', ']']],
@@ -3189,6 +3367,7 @@ addEventListener('keydown', (e) => { // 捕获阶段，避免被地图拦截方�
   else if (e.key === '2') setCamera('chase');
   else if (e.key === '3') setCamera('overhead');
   else if (e.key === '4') setCamera('free');
+  else if (e.key === 'v' || e.key === 'V') setView(scene3dState.active ? 'map' : 'scene3d');
 }, true);
 
 // ---------- 语言与单位 ----------
@@ -3231,4 +3410,4 @@ syncControlModeUi();
 syncControls();
 boot();
 requestAnimationFrame(frame);
-window.__velorealm = { state, rideMap, profile }; // 调试用
+window.__velorealm = { state, rideMap, profile, get scene3d() { return scene3dState.scene; } }; // 调试用

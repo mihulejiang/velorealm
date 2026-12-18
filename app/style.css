@@ -71,9 +71,17 @@ button { cursor: pointer; border: 0; background: none; padding: 0; }
 kbd { font: 500 11px var(--font-sans); padding: 1px 5px; border-radius: 4px; background: rgb(255 255 255 / .06); border: 1px solid var(--input); color: var(--foreground); }
 
 #map { position: fixed; inset: 0; }
-/* 地图上下压暗，保证浮层文字的对比度（功能性遮罩，不是装饰） */
+#map.behind-scene { visibility: hidden; }
+#scene3d { position: fixed; inset: 0; background: #cfdae4; }
+#scene3d[hidden] { display: none; }
+#scene3d canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+#scene3d canvas:active { cursor: grabbing; }
+.scene3d-attr { position: absolute; right: var(--gap); bottom: calc(var(--above-dock) - var(--gap) + 2px); z-index: 1; font-size: 10px; color: rgba(255,255,255,.78); text-shadow: 0 1px 2px rgba(0,0,0,.6); pointer-events: none; }
+/* 地图上下压暗，保证浮层文字的对比度（功能性遮罩，不是装饰）；3D 实景用轻量渐变保留蓝天、远山与近景路面通透感 */
 .vignette { position: fixed; inset: 0; pointer-events: none; z-index: 1;
   background: linear-gradient(180deg, rgb(10 11 10 / .5) 0, transparent 16%, transparent 64%, rgb(10 11 10 / .65) 100%); }
+body:has(#scene3d:not([hidden])) .vignette {
+  background: linear-gradient(180deg, rgb(10 12 14 / .26) 0, transparent 13%, transparent 74%, rgb(10 12 14 / .42) 100%); }
 
 /* ---------- 表面 ---------- */
 .glass {
@@ -125,9 +133,18 @@ b { font-weight: 500; font-variant-numeric: tabular-nums; }
   box-shadow: inset 0 1px 0 0 rgb(255 255 255 / .25), 0 4px 14px -4px var(--primary);
 }
 .segmented { display: inline-flex; gap: 2px; }
+/* 实景画面下只作用于地图的控件（镜头、3D 地形、底图）变淡；点击会切回地图再生效 */
+.toolbar .dim { opacity: .45; transition: opacity .15s var(--ease-out); }
+.toolbar .dim:hover, .toolbar .dim:focus-within, .toolbar .dim:focus-visible { opacity: 1; }
+#camModes.dim button.active, .icon-btn.on.dim { background: transparent; box-shadow: none; color: var(--foreground); }
+#viewModes { margin-right: 4px; }
+/* 顶栏放不下时由 main.js 的 fitToolbars() 逐级收紧 */
+body.fit-cam #camModes .lbl, body.fit-dev .toolbar.left .lbl, body.fit-view #viewModes .lbl { display: none; }
+body.bars-stacked { --below-bar: calc(var(--top) + 2 * var(--bar-h) + 8px + var(--gap)); }
+body.bars-stacked .toolbar.right { top: calc(var(--top) + var(--bar-h) + 8px); }
 
-.select-pill { position: relative; padding-right: 28px; color: var(--foreground); }
-.select-pill select { appearance: none; background: none; border: 0; outline: 0; max-width: 240px; cursor: pointer; font-weight: 500; text-overflow: ellipsis; }
+.select-pill { position: relative; padding-right: 28px; color: var(--foreground); overflow: hidden; }
+.select-pill select { appearance: none; background: none; border: 0; outline: 0; max-width: 240px; min-width: 0; overflow: hidden; white-space: nowrap; cursor: pointer; font-weight: 500; text-overflow: ellipsis; }
 .select-pill select option, .select-pill select optgroup { background: var(--popover); color: var(--foreground); }
 .select-pill .chev { position: absolute; right: 9px; color: var(--muted-foreground); pointer-events: none; }
 .select-pill > [data-icon]:first-child { color: var(--glass-primary-text); }
@@ -145,7 +162,10 @@ b { font-weight: 500; font-variant-numeric: tabular-nums; }
 .spin { display: inline-flex; animation: spin .9s linear infinite; }
 
 /* 顶部居中提示栈：状态条在上、Toast 在下，顺序堆叠不重叠 */
-.top-notices { position: fixed; z-index: 55; top: var(--below-bar); left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: none; max-width: calc(100vw - 2 * var(--card-w) - 4 * var(--gap)); }
+/* --hud-w：右侧数据栏占的宽度；顶部通知、底部爬坡提示条在剩余区域里居中，与画面中心（骑手）对齐 */
+body { --hud-w: var(--card-w); }
+body.hud-wide { --hud-w: calc(2 * var(--card-w) + var(--gap)); }
+.top-notices { position: fixed; z-index: 55; top: var(--below-bar); left: calc((100vw - var(--hud-w) - var(--gap)) / 2); transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: none; max-width: calc(100vw - var(--hud-w) - 4 * var(--gap)); }
 .status-stack { display: flex; flex-direction: column; align-items: center; gap: 8px; max-width: 100%; pointer-events: none; }
 body:has(.panel.open, .overlay.show) .ready-banner { display: none; }
 .loading-badge, .ready-banner { display: none; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px; font-size: 12px; color: var(--foreground); pointer-events: auto; white-space: nowrap; }
@@ -203,9 +223,16 @@ input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 16px;
 input[type=range]::-webkit-slider-thumb:active { transform: scale(1.15); }
 
 /* ---------- 指标卡（左功率、右坡度，同宽同节奏） ---------- */
-.card { position: fixed; z-index: 20; top: var(--below-bar); width: var(--card-w); max-height: calc(100vh - var(--below-bar) - var(--above-dock)); max-height: calc(100dvh - var(--below-bar) - var(--above-dock)); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: rgb(255 255 255 / .18) transparent; padding: var(--pad); border-radius: var(--radius-card); animation: rise-in .6s var(--ease-out) both; }
-.metrics { left: var(--gap); animation-delay: .08s; }
-.grade { right: var(--gap); animation-delay: .12s; }
+/* 数据卡片集中在右侧一列，画面左侧与中间留给地图 / 实景；两张卡片放不下时整列滚动 */
+.hud-col { position: fixed; z-index: 20; top: var(--below-bar); right: var(--gap); width: var(--card-w); max-height: calc(100vh - var(--below-bar) - var(--above-dock)); max-height: calc(100dvh - var(--below-bar) - var(--above-dock));
+  display: flex; flex-direction: column; gap: var(--gap); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; border-radius: var(--radius-card); }
+.hud-col::-webkit-scrollbar { display: none; }
+/* 竖排放不下（窗口偏矮或卡片展开）时在右侧并成两列，由 main.js 的 fitHud() 判断 */
+body.hud-wide .hud-col { width: calc(2 * var(--card-w) + var(--gap)); flex-direction: row; align-items: flex-start; }
+body.hud-wide .hud-col .card { width: var(--card-w); }
+.card { flex: none; padding: var(--pad); border-radius: var(--radius-card); animation: rise-in .6s var(--ease-out) both; }
+.metrics { animation-delay: .08s; }
+.grade { animation-delay: .12s; }
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .mode-chip { height: 22px; padding: 0 8px; border-radius: 999px; font-size: 11px; font-weight: 500; color: var(--muted-foreground); background: rgb(255 255 255 / .06); border: 1px solid var(--glass-border); transition: background-color .15s var(--ease-out), color .15s var(--ease-out); }
 .mode-chip:hover { color: var(--foreground); background: rgb(255 255 255 / .12); }
@@ -262,7 +289,7 @@ input[type=range]::-webkit-slider-thumb:active { transform: scale(1.15); }
 .workout.done .wk-target b, .workout.done .wk-step { opacity: .6; }
 
 /* ---------- 计时段（底栏上方居中，与剖面上的计时段对应） ---------- */
-.segment-pill { position: fixed; z-index: 25; left: 50%; bottom: var(--above-dock); display: flex; align-items: center; gap: 10px; padding: 6px 16px 6px 6px; border-radius: 999px;
+.segment-pill { position: fixed; z-index: 25; left: calc((100vw - var(--hud-w) - var(--gap)) / 2); bottom: var(--above-dock); display: flex; align-items: center; gap: 10px; padding: 6px 16px 6px 6px; border-radius: 999px;
   transform: translate(-50%, 8px); opacity: 0; pointer-events: none; transition: opacity .35s var(--ease-out), transform .35s var(--ease-out); }
 .segment-pill.show { opacity: 1; transform: translate(-50%, 0); }
 .segment-pill .seg-ic { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; flex: none; color: var(--secondary-foreground); background: var(--secondary); }
@@ -429,12 +456,22 @@ dialog.confirm-dialog .actions { display: flex; flex-wrap: wrap; gap: 8px; justi
 @media (max-width: 760px) {
   /* 两条工具栏放不下一行：右侧工具栏下移一行，卡片、抽屉、提示随之下移；底栏变两行 */
   :root { --card-w: calc((100vw - 3 * var(--gap)) / 2); --pad: 10px; --dock-h: 156px; --below-bar: calc(var(--top) + 2 * var(--bar-h) + 8px + var(--gap)); }
+  /* 窄屏右侧放不下一列：两张卡片在顶部并排，各占一半 */
+  .hud-col { top: calc(var(--below-bar) + var(--status-offset, 0px)); max-height: calc(100dvh - var(--below-bar) - var(--above-dock) - var(--status-offset, 0px)); left: var(--gap); width: auto; flex-direction: row; align-items: flex-start; }
+  .hud-col .card { flex: 1 1 0; min-width: 0; max-height: 100%; overflow-y: auto; }
+  body { --hud-w: calc(0px - var(--gap)); } /* 窄屏数据栏在顶部，提示条整屏居中 */
+  .top-notices { max-width: calc(100vw - 2 * var(--gap)); }
   .brand { font-size: 0; gap: 0; padding: 0 2px; }
   .toolbar.right { top: calc(var(--top) + var(--bar-h) + 8px); }
+  /* 右栏 12 个按钮：收窄到 26 px 才能在 390 px 宽内放下 */
+  .toolbar.right .icon-btn, .toolbar.right .segmented button { width: 26px; padding: 0; }
+  #viewModes { margin-right: 2px; }
   .select-pill { padding: 0 24px 0 8px; }
   .select-pill > [data-icon]:first-child { display: none; }
   .select-pill select { max-width: 104px; }
-  .device { padding: 0 8px; }
+  .toolbar.left .pill { padding: 0 5px; gap: 3px; }
+  .ready-banner, .loading-badge { max-width: 100%; white-space: normal; overflow-wrap: anywhere; padding: 4px 8px; }
+  .ready-banner .mini { flex: none; }
   .hero { font-size: 40px; }
   .sub { flex-wrap: nowrap; white-space: nowrap; }
   .sub b, .sub #mWkg, .sub #mAvgP { font-size: 13px; }
@@ -691,6 +728,38 @@ dialog.form-dialog .file-name { font-size: 12px; color: var(--muted-foreground);
 .wbal-row { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
 .wbal-track { height: 4px; border-radius: 2px; background: rgb(255 255 255 / .1); overflow: hidden; }
 .wbal-track i { display: block; height: 100%; background: var(--primary); transition: width .4s var(--ease-out), background-color .3s var(--ease-out); }
+
+/* 实景骑行优先在单列中展示完整数据，课表展开后仍由 fitHud 按实际高度切换布局。 */
+body:has(#scene3d:not([hidden])) .hud-col {
+  --pad: 4px;
+  gap: 4px;
+  line-height: 1.2;
+}
+body:has(#scene3d:not([hidden])) .hud-col .card { padding: 6px 10px; }
+body:has(#scene3d:not([hidden])) .hud-col .hero { font-size: 34px; margin: 1px 0; }
+body:has(#scene3d:not([hidden])) .hud-col :is(.kpi, .remain > div) { gap: 0; }
+body:has(#scene3d:not([hidden])) .hud-col :is(.kpi, .remain) b { font-size: 16px; }
+body:has(#scene3d:not([hidden])) .hud-col .adv-hud { padding-top: var(--pad); }
+body:has(#scene3d:not([hidden])) .hud-col :is(.adv-hud-head, .ahead-head) { margin-bottom: 3px; }
+body:has(#scene3d:not([hidden])) .hud-col .adv-hud-grid { gap: 3px; }
+body:has(#scene3d:not([hidden])) .hud-col .adv-cell { padding: 2px 4px; gap: 0; }
+body:has(#scene3d:not([hidden])) .hud-col .ctrl-mode-bar { margin-top: var(--pad); }
+body:has(#scene3d:not([hidden])) .hud-col .bars { height: 20px; }
+@media (min-width: 761px) {
+  body:has(#scene3d:not([hidden])) .hud-col :is(.kpi, .remain > div:not(.ghost-row)) { flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+  body:has(#scene3d:not([hidden])) .hud-col .eyebrow { gap: 3px; letter-spacing: 0; }
+  body:has(#scene3d:not([hidden])) { --card-w: 260px; }
+  body:has(#scene3d:not([hidden])) .hud-col .card-head { float: right; flex-direction: column; gap: 1px; align-items: flex-end; }
+  body:has(#scene3d:not([hidden])) .hud-col .sub { clear: both; }
+}
+@media (max-width: 760px) {
+  body:has(#scene3d:not([hidden])) .hud-col .card { padding: 5px 7px; }
+  body:has(#scene3d:not([hidden])) .hud-col .hero { font-size: 28px; }
+  body:has(#scene3d:not([hidden])) .hud-col .kpi { flex-direction: row; flex-wrap: wrap; justify-content: space-between; align-items: center; }
+  body:has(#scene3d:not([hidden])) .hud-col .kpi b { font-size: 14px; }
+  body:has(#scene3d:not([hidden])) .hud-col .kpi .eyebrow { gap: 2px; letter-spacing: 0; }
+  body:has(#scene3d:not([hidden])) .hud-col .sub { white-space: normal; flex-wrap: wrap; }
+}
 
 /* 路线选择页弹窗 */
 dialog.route-lib-dialog { width: min(960px, calc(100vw - 2 * var(--gap))); max-height: calc(100dvh - 2 * var(--gap)); padding: 0; overflow: hidden; }

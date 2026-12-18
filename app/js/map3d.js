@@ -202,6 +202,7 @@ export class RideMap extends EventTarget {
     this.gradeGradient = ['interpolate', ['linear'], ['line-progress'], ...dedup];
     this.geojson = { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: route.lon.map((lon, i) => [lon, route.lat[i]]) } };
     await this.ready;
+    if (this.route !== route) return;
     try {
       this.addRouteLayers();
       this.marker.setLngLat([route.lon[0], route.lat[0]]).addTo(this.map);
@@ -244,9 +245,9 @@ export class RideMap extends EventTarget {
     try {
       const lons = this.route.lon, lats = this.route.lat;
       const bounds = [[Math.min(...lons), Math.min(...lats)], [Math.max(...lons), Math.max(...lats)]];
-      // 边距随窗口变化：两侧让出指标卡，底部让出剖面栏
+      // 边距随窗口变化：底部让出剖面栏；右侧数据栏已由 setViewInset 的地图内边距让出（fitBounds 会叠加）
       const { clientWidth: w, clientHeight: h } = this.map.getContainer();
-      const side = Math.round(Math.min(300, w * 0.26)), bottom = Math.round(Math.min(220, h * 0.24));
+      const side = Math.round(Math.min(60, w * 0.05)), bottom = Math.round(Math.min(220, h * 0.24));
       this.map.fitBounds(bounds, { padding: { top: Math.round(Math.min(110, h * 0.14)), bottom, left: side, right: side }, pitch: 50, bearing: -18, duration });
     } catch { /* 忽略离线或未就绪容器尺寸异常 */ }
   }
@@ -304,4 +305,12 @@ export class RideMap extends EventTarget {
   }
 
   resize() { this.map.resize(); }
+
+  /** 被界面遮住的边距（像素，{ top, right, bottom }）：镜头中心与骑手落在剩余区域正中 */
+  setViewInset({ top = 0, right = 0, bottom = 0 }) {
+    const key = `${top},${right},${bottom}`;
+    if (this.viewInsetKey === key) return;
+    this.viewInsetKey = key;
+    this.map.setPadding({ top, bottom, left: 0, right });
+  }
 }
