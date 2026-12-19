@@ -1,0 +1,155 @@
+/* 预览标记由 MapLibre 定位，不遮挡地图手势。 */
+.route-preview-marker {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  border: 2px solid #0f294c;
+  background: #f3f8ff;
+  box-shadow: 0 0 0 4px rgb(97 173 255 / .55), 0 2px 9px #111e;
+  pointer-events: none;
+  z-index: 3;
+}
+
+#scene3d canvas { touch-action: none; cursor: grab; }
+#scene3d canvas:active { cursor: grabbing; }
+
+/* 路线库靠左展开，保留右侧仪表和地图上下文。 */
+dialog#routeLibModal {
+  inset: var(--top) auto auto max(var(--gap), env(safe-area-inset-left));
+  margin: 0;
+  width: min(414px, calc(100vw - 2 * var(--gap)));
+  max-width: none;
+  height: calc(100dvh - var(--top) - var(--gap) - env(safe-area-inset-bottom));
+  max-height: none;
+  background: rgb(20 25 33 / .98);
+  border: 1px solid var(--glass-rim);
+  border-radius: var(--radius-card);
+  box-shadow: 0 12px 44px -12px #03070fcc;
+  padding: 0;
+  overflow: hidden;
+}
+dialog#routeLibModal[open] {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  animation: route-open .2s var(--ease-out);
+}
+dialog#routeLibModal::backdrop { background: rgb(5 9 16 / .36); }
+@keyframes route-open {
+  from { opacity: 0; transform: translateX(-16px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+#routeLibModal .rl-head { padding: 13px 15px; gap: 11px; }
+#routeLibModal .rl-head h2 { font-size: 16px; font-weight: 600; }
+.rl-head .segmented {
+  display: grid;
+  grid-template-columns: .75fr 1fr 1.05fr 1.18fr;
+  width: 100%;
+  background: rgb(4 9 18 / .42);
+  border-radius: 10px;
+  padding: 3px;
+}
+.rl-head .segmented button {
+  height: 30px;
+  min-width: 0;
+  padding: 0 4px;
+  font-size: 12px;
+  border-radius: 8px;
+  justify-content: center;
+}
+.rl-head .segmented button.active {
+  color: var(--foreground);
+  background: #303c4e;
+  box-shadow: 0 1px 3px #07111e44, inset 0 1px rgb(255 255 255 / .06);
+}
+.rl-body {
+  padding: 12px;
+  overscroll-behavior: contain;
+  min-height: 0;
+  scroll-padding-block: 12px;
+}
+.rl-body .empty {
+  max-width: 32em;
+  margin: 6vh auto 0;
+  padding: 0 16px;
+  text-align: center;
+  color: var(--muted-foreground);
+  line-height: 1.8;
+  text-wrap: pretty;
+}
+.rl-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.rl-card {
+  min-width: 0;
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+  background: rgb(212 228 255 / .035);
+}
+.rl-card.current {
+  background: rgb(91 155 255 / .085);
+  border-color: rgb(115 173 255 / .6);
+}
+.rl-select {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+  padding: 12px;
+  text-align: left;
+  transition: background .16s var(--ease-out);
+}
+.rl-select:focus-visible { outline-offset: -3px; border-radius: 10px; }
+.rl-select:hover { background: rgb(143 183 247 / .06); }
+.rl-select:active { background: rgb(143 183 247 / .12); }
+.rl-card-head { align-items: center; }
+.rl-card-title { flex: 1; font-size: 14px; }
+.rl-next { color: var(--muted-foreground); transition: transform .18s var(--ease-out); }
+.rl-select:hover .rl-next { transform: translateX(2px); color: var(--glass-primary-text); }
+.rl-svg-wrap {
+  height: 40px;
+  background: linear-gradient(to top, rgb(115 169 251 / .045), transparent);
+  border: 0;
+  border-radius: 4px;
+}
+.rl-svg-wrap line { vector-effect: non-scaling-stroke; }
+.rl-stats > span { display: grid; gap: 1px; font-size: 11px; }
+.rl-stats b { font-weight: 560; font-size: 13px; }
+.rl-cache-row {
+  margin: 0 10px;
+  padding: 4px 0;
+  border-top: 1px solid rgb(255 255 255 / .07);
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+.rl-cache-badge:empty { display: none; }
+.rl-cache-badge.cached { color: #94d9b5; }
+.rl-cache-row .mini {
+  padding-inline: 5px;
+  color: var(--muted-foreground);
+  background: transparent;
+  border-color: transparent;
+}
+.rl-cache-row .mini:hover { color: var(--glass-primary-text); background: rgb(117 173 255 / .09); }
+.rl-acts { margin: 0 0 0 auto; padding: 0; border: none; }
+.rl-acts .icon-btn { width: 30px; height: 30px; color: var(--muted-foreground); }
+.rl-acts .icon-btn:hover { color: var(--foreground); }
+.rl-acts .danger:hover { background: rgb(217 88 88 / .13); color: #ff9393; }
+.rl-prog { height: 3px; margin-top: 0; }
+.vt-act-row button { flex: none; }
+@media (max-width: 420px) {
+  dialog#routeLibModal {
+    width: 100vw;
+    height: 100dvh;
+    inset: 0;
+    border: none;
+    border-radius: 0;
+    padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+  }
+  .rl-head .segmented button { font-size: 11px; }
+  .rl-stats > span { font-size: 10px; }
+  .rl-stats b { font-size: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  dialog#routeLibModal[open] { animation: none; }
+  .rl-next, .rl-select { transition: none; }
+}

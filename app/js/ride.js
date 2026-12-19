@@ -277,13 +277,18 @@ export class Ride {
     this.lapIndex = 0;
     this.lapMarks = []; // 手动记圈分界：{ lap, startT, t, startD, d, dur, dist }
     this.input = { power: 0, cadence: 0, heartRate: null };
+    this.simulatedInput = false;
+    this.simulated = false;
     this.energyJ = 0;
     this.autoPause = true; // 不踩且几乎停下时停表、不记录
     this.autoPaused = false;
     this.target = null; // 训练进行中：{ st: 步骤序号, tw: 目标瓦数|null }，随记录点保存
   }
 
-  setInput(partial) { Object.assign(this.input, partial); }
+  setInput(partial, simulated = false) {
+    if (partial.power != null) this.simulatedInput = simulated;
+    Object.assign(this.input, partial);
+  }
 
   get position() { return this.route.atTrack(this.dist); }
 
@@ -301,6 +306,8 @@ export class Ride {
       return;
     }
     this.autoPaused = false;
+    // 仅记录实际用于推进本次骑行的来源。中途换回真机也保留模拟标记。
+    if (this.simulatedInput) this.simulated = true;
     this.elapsed += dt;
     this.wallElapsed += dt;
     const pos = this.route.atTrack(this.dist);
@@ -386,6 +393,8 @@ export class Ride {
   }
 
   record(replaceSameSec = false) {
+    // 手动结束可在下一次物理步进前直接写入末次输入。
+    if (this.simulatedInput) this.simulated = true;
     const p = this.route.atTrack(this.dist);
     const tg = this.target;
     const item = {
@@ -419,7 +428,7 @@ export class Ride {
       v: 1, routeId: this.route.id, savedAt: Date.now(),
       rider: this.rider, dist: this.dist, speed: this.speed, moving: this.moving, elapsed: this.elapsed,
       wallElapsed: Math.max(this.elapsed, this.wallElapsed || 0),
-      started: this.started, finished: this.finished, routeCompleted: this.routeCompleted,
+      started: this.started, finished: this.finished, routeCompleted: this.routeCompleted, simulated: this.simulated,
       routeFinishElapsed: this.routeFinishElapsed, extended: this.extended, eleGain: this.eleGain,
       startWall: this.startWall?.toISOString() ?? null,
       lapIndex: this.lapIndex, lapMarks: this.lapMarks,
@@ -431,6 +440,7 @@ export class Ride {
     if (snap?.v !== 1 || snap.routeId !== route.id) throw new Error(t`快照与路线不匹配`);
     if (!Number.isFinite(snap.dist) || !Number.isFinite(snap.elapsed) || !Array.isArray(snap.samples)) throw new Error(t`快照数据损坏`);
     const ride = new Ride(route, snap.rider);
+    ride.simulated = !!snap.simulated;
     for (const k of ['dist', 'speed', 'moving', 'elapsed', 'started', 'finished', 'samples', 'nextSampleAt', 'segmentTimes', 'energyJ']) ride[k] = snap[k];
     ride.wallElapsed = Number.isFinite(snap.wallElapsed) ? Math.max(ride.elapsed, snap.wallElapsed) : ride.elapsed;
     ride.lapIndex = Number.isInteger(snap.lapIndex) && snap.lapIndex >= 0 ? snap.lapIndex : 0;
@@ -491,7 +501,9 @@ export class Ride {
       startD = endD;
       return `<Lap StartTime="${lapStartIso}"><TotalTimeSeconds>${lapSec.toFixed(1)}</TotalTimeSeconds><DistanceMeters>${lapDist.toFixed(1)}</DistanceMeters><Calories>${calories}</Calories><Intensity>Active</Intensity><TriggerMethod>Manual</TriggerMethod>\n<Track>\n${pts}\n</Track></Lap>`;
     }).join('\n');
-    const notes = t`VeloRealm 虚拟骑行：${escapeXml(this.route.name)}`;
+    const notes = this.simulated
+      ? t`VeloRealm 模拟试骑：${escapeXml(this.route.name)}`
+      : t`VeloRealm 虚拟骑行：${escapeXml(this.route.name)}`;
     return `<?xml version="1.0" encoding="UTF-8"?>
 <TrainingCenterDatabase xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2" xmlns:ns3="http://www.garmin.com/xmlschemas/ActivityExtension/v2">
 <Activities><Activity Sport="Biking"><Id>${iso(0)}</Id>

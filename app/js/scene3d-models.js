@@ -348,7 +348,7 @@ function getRiderContactShadowTexture() {
   for (let y = 0; y < H; y++) {
     const ny = (y + 0.5) / H * 2 - 1; // -1..+1 对应平面长度 1.85 m（半长 0.925 m）
     for (let x = 0; x < W; x++) {
-      const nx = (x + 0.5) / W * 2 - 1; // -1..+1 对应平面宽度 0.55 m（半宽 0.275 m）
+      const nx = (x + 0.5) / W * 2 - 1; // -1..+1 对应平面宽度 0.72 m（半宽 0.36 m）
       // 前后轮接地点距离中心 z=0.08 均为 ±0.50 m -> ny = ±0.54
       const rearPatch = Math.exp(-(nx * nx / 0.065 + Math.pow(ny - 0.54, 2) / 0.065));
       const frontPatch = Math.exp(-(nx * nx / 0.065 + Math.pow(ny + 0.54, 2) / 0.065));
@@ -359,7 +359,7 @@ function getRiderContactShadowTexture() {
       data[idx] = 10;
       data[idx + 1] = 14;
       data[idx + 2] = 20;
-      data[idx + 3] = Math.round(alpha * 150);
+      data[idx + 3] = Math.round(alpha * 205);
     }
   }
   const tex = new THREE.DataTexture(data, W, H, THREE.RGBAFormat);
@@ -384,8 +384,8 @@ export function buildRider({ jersey = '#2f6fe4', accent = '#f5f7fa', ghost = fal
       polygonOffset: true,
       polygonOffsetFactor: -1,
     });
-    const shadowPlane = new THREE.Mesh(new THREE.PlaneGeometry(0.55, 1.85).rotateX(-Math.PI / 2), shadowMat);
-    shadowPlane.position.set(0, 0.008, 0.08);
+    const shadowPlane = new THREE.Mesh(new THREE.PlaneGeometry(0.72, 1.85).rotateX(-Math.PI / 2), shadowMat);
+    shadowPlane.position.set(0, 0.012, 0.08);
     shadowPlane.renderOrder = 1;
     g.add(shadowPlane);
   }

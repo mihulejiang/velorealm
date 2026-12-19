@@ -69,7 +69,7 @@ export function compliance(samples, steps) {
     const power = avg(g.map((s) => Math.max(0, s.power || 0)));
     const targetAvg = avg(tws);
     return {
-      index, label: step.label, intensity: step.intensity, target: step.watts ?? null, plannedSec: step.dur,
+      index, label: step.label, intensity: step.intensity, target: step.watts ?? null, plannedSec: step.plannedSec ?? step.dur,
       sec: g.length, targetAvg, power,
       ratio: targetAvg && power != null ? power / targetAvg : null,
       hr: avg(g.filter((s) => s.hr > 0).map((s) => s.hr)),
@@ -110,7 +110,7 @@ export function analyzeRide(samples, athlete) {
 export function estimateFtpFromRide(samples, { workout = null, currentFtp = 0, minDelta = 3 } = {}) {
   if (!Array.isArray(samples) || !samples.length) return null;
   const power = samples.map((s) => Math.max(0, Number(s?.power) || 0));
-  const ramp = isRampTestWorkout(workout);
+  const ramp = !workout?.mixed && isRampTestWorkout(workout);
   let estimatedFtp = null;
   let method = null;
   let basisWatts = null;
@@ -158,7 +158,7 @@ export function aggregateRides(rides, now = new Date()) {
   const bestBySec = new Map();
 
   for (const rec of rides || []) {
-    if (!rec) continue;
+    if (!rec || rec.simulated) continue;
     const distM = Math.max(0, Number(rec.dist) || 0);
     const gainM = Math.max(0, Number(rec.gain) || 0);
     const elapsedSec = Math.max(0, Number(rec.elapsed) || 0);

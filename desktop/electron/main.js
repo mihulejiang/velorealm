@@ -408,7 +408,7 @@ function showChooser(parent, devices, callback) {
     fullscreenable: false,
     title: meta.title,
     show: false,
-    backgroundColor: '#111311',
+    backgroundColor: '#0b0e13',
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
@@ -535,7 +535,7 @@ function createWindow() {
     show: false,
     autoHideMenuBar: true,
     // --background in app/style.css; the app is dark-only.
-    backgroundColor: '#111311',
+    backgroundColor: '#0b0e13',
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,

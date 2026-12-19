@@ -88,6 +88,8 @@ export class RideMap extends EventTarget {
     this.camBearing = null;
     this.camCenter = null;
     this.progressPainted = -1;
+    this.styleReady = false;
+    this.styleTerrain = terrain;
     this.map = new maplibregl.Map({
       container,
       style: buildStyle(basemap, terrain, exaggeration),
@@ -131,6 +133,10 @@ export class RideMap extends EventTarget {
       if (this.mode !== 'free') this.zoomPref[this.mode] = this.map.getZoom();
     });
     this.map.on('style.load', () => {
+      // style.load 后即可操作图层。isStyleLoaded 还等待瓦片和数据源，骑行中可能一直为 false。
+      clearTimeout(this._loadFallback);
+      this.styleReady = true;
+      if (this.styleTerrain !== this.opts.terrain) this.setTerrain(this.opts.terrain);
       this.addRouteLayers();
       this.dispatchEvent(new CustomEvent('loading', { detail: { loading: false } }));
     });
@@ -148,10 +154,28 @@ export class RideMap extends EventTarget {
     gel.title = t`幽灵骑手：个人最好`;
     this.ghostMarker = new maplibregl.Marker({ element: gel, pitchAlignment: 'map', rotationAlignment: 'map' });
     this.ghostShown = false;
+    const dot = document.createElement('div');
+    dot.className = 'route-preview-marker';
+    this.previewMarker = new maplibregl.Marker({ element: dot });
+  }
+
+  /** 仅标记剖面上的悬停位置，不改变跟随模式或相机。 */
+  setPreview(dist) {
+    if (dist == null || !this.route) {
+      if (this.previewVisible) this.previewMarker.remove();
+      this.previewVisible = false;
+      return;
+    }
+    const p = this.route.at(dist);
+    this.previewMarker.setLngLat([p.lon, p.lat]);
+    if (!this.previewVisible) this.previewMarker.addTo(this.map);
+    this.previewVisible = true;
   }
 
   /** 幽灵骑手位置；null 隐藏 */
   setGhost(dist) {
+    if (this.lastGhostDist === dist) return;
+    this.lastGhostDist = dist;
     if (dist == null || !this.route) {
       if (this.ghostShown) { this.ghostMarker.remove(); this.ghostShown = false; }
       return;
@@ -169,52 +193,58 @@ export class RideMap extends EventTarget {
   }
 
   setBasemap(id) {
+    if (this.opts.basemap === id) return;
     this.opts.basemap = id;
     this.dispatchEvent(new CustomEvent('loading', { detail: { loading: true, text: BASEMAPS[id]?.label ? t`正在加载${BASEMAPS[id].label}底图…` : t`正在加载底图…` } }));
     clearTimeout(this._loadFallback);
     this._loadFallback = setTimeout(() => this.dispatchEvent(new CustomEvent('loading', { detail: { loading: false } })), 4000);
-    this.map.setStyle(buildStyle(id, this.opts.terrain, this.opts.exaggeration));
+    this.styleReady = false;
+    this.styleTerrain = this.opts.terrain;
+    this.layerRoute = null;
+    this.map.setStyle(buildStyle(id, this.opts.terrain, this.opts.exaggeration), { diff: false });
   }
 
   setTerrain(on) {
     this.opts.terrain = on;
+    if (!this.styleReady) return;
     this.map.setTerrain(on ? { source: 'dem', exaggeration: this.opts.exaggeration } : null);
     if (this.map.getLayer('hillshade')) this.map.setLayoutProperty('hillshade', 'visibility', on ? 'visible' : 'none');
   }
 
   async setRoute(route) {
+    this.setPreview(null);
+    this.setGhost(null);
     this.route = route;
+    this.lastDist = null;
     this.progressPainted = -1;
-    // 预计算：路线长度归一化进度、坡度渐变
-    const n = route.d.length;
-    const stops = [];
-    let last = null;
-    for (let i = 0; i < n; i += 2) {
-      const c = gradeColor(route.grade[i]);
-      if (c !== last || i >= n - 2) { stops.push(route.d[i] / route.length, c); last = c; }
+    // 每次换线都同步着色，坡度相同的相邻区间合并。
+    const stops = [gradeColor(route.grade[0])];
+    let lastD = 0;
+    for (let i = 1; i < route.d.length - 1; i++) {
+      const color = gradeColor(route.grade[i]);
+      if (color !== stops.at(-1) && route.d[i] > lastD) {
+        stops.push(route.d[i] / route.length, color);
+        lastD = route.d[i];
+      }
     }
-    // line-progress 渐变要求递增的停靠点
-    const dedup = [];
-    for (let i = 0; i < stops.length; i += 2) {
-      if (dedup.length && stops[i] <= dedup[dedup.length - 2]) continue;
-      dedup.push(stops[i], stops[i + 1]);
-    }
-    this.gradeGradient = ['interpolate', ['linear'], ['line-progress'], ...dedup];
+    this.gradeGradient = ['step', ['line-progress'], ...stops];
+    if (stops.length === 1) this.gradeGradient.push(1, stops[0]);
     this.geojson = { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: route.lon.map((lon, i) => [lon, route.lat[i]]) } };
     await this.ready;
     if (this.route !== route) return;
-    try {
-      this.addRouteLayers();
-      this.marker.setLngLat([route.lon[0], route.lat[0]]).addTo(this.map);
-      this.overview();
-    } catch { /* 离线或地图初始化异常时仍允许骑行继续 */ }
+    this.addRouteLayers();
+    this.marker.setLngLat([route.lon[0], route.lat[0]]).addTo(this.map);
+    // 概览由 resetRide 在切换到自由镜头时执行，避免调用两次 fitBounds。
   }
 
   addRouteLayers() {
     const m = this.map;
-    if (!this.geojson || !m.isStyleLoaded()) return;
-    if (m.getSource('route')) { m.getSource('route').setData(this.geojson); }
-    else {
+    if (!this.geojson || !this.styleReady || this.layerRoute === this.route) return;
+    if (m.getSource('route')) {
+      m.getSource('route').setData(this.geojson);
+      m.setPaintProperty('route-line', 'line-gradient', this.gradeGradient);
+      for (const id of ['route-done', 'route-done-glow']) m.setPaintProperty(id, 'line-gradient', this.doneGradient(0));
+    } else {
       m.addSource('route', { type: 'geojson', data: this.geojson, lineMetrics: true });
       m.addLayer({ id: 'route-casing', type: 'line', source: 'route', layout: { 'line-join': 'round', 'line-cap': 'round' },
         paint: { 'line-color': '#090d16', 'line-width': ['interpolate', ['linear'], ['zoom'], 12, 6, 17, 13], 'line-opacity': 0.5 } });
@@ -231,6 +261,7 @@ export class RideMap extends EventTarget {
       m.addSource('ends', { type: 'geojson', data: ends });
       m.addLayer({ id: 'ends', type: 'circle', source: 'ends', paint: { 'circle-radius': 6.5, 'circle-color': ['match', ['get', 'role'], 'start', '#22c55e', '#ef4444'], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2.5, 'circle-pitch-alignment': 'map' } });
     }
+    this.layerRoute = this.route;
     this.progressPainted = -1;
   }
 
@@ -259,15 +290,12 @@ export class RideMap extends EventTarget {
     const p = r.atTrack(dist);
     const rd = p.routeDist;
     const dir = p.dir;
-    this.marker.setLngLat([p.lon, p.lat]);
-    const headPt = r.at(rd + 25 * dir);
-    if (Math.hypot(headPt.lon - p.lon, headPt.lat - p.lat) > 1e-6) {
-      this.riderBearing = bearing(p.lon, p.lat, headPt.lon, headPt.lat);
-      if (typeof this.marker.setRotation === 'function') this.marker.setRotation(this.riderBearing);
+    if (dist !== this.lastDist) {
+      this.lastDist = dist;
+      this.updateMarker(r, p, rd, dir);
     }
-
     const frac = Math.min(1, dist / r.length);
-    if (Math.abs(frac - this.progressPainted) > 0.0004 && this.map.getLayer('route-done')) {
+    if (Math.abs(frac - this.progressPainted) > 0.0004 && this.styleReady && this.map.getLayer('route-done')) {
       const g = this.doneGradient(frac);
       this.map.setPaintProperty('route-done', 'line-gradient', g);
       this.map.setPaintProperty('route-done-glow', 'line-gradient', g);
@@ -275,6 +303,19 @@ export class RideMap extends EventTarget {
     }
 
     if (this.mode === 'free' || this.userZooming) return;
+    this.follow(r, p, rd, dir, dt);
+  }
+
+  updateMarker(r, p, rd, dir) {
+    this.marker.setLngLat([p.lon, p.lat]);
+    const headPt = r.at(rd + 25 * dir);
+    if (Math.hypot(headPt.lon - p.lon, headPt.lat - p.lat) > 1e-6) {
+      this.riderBearing = bearing(p.lon, p.lat, headPt.lon, headPt.lat);
+      if (typeof this.marker.setRotation === 'function') this.marker.setRotation(this.riderBearing);
+    }
+  }
+
+  follow(r, p, rd, dir, dt) {
     const cfg = CAMERA_MODES[this.mode] || CAMERA_MODES.chase;
     const zoomTarget = this.zoomPref[this.mode] ?? cfg.zoom;
     const lookAheadM = cfg.lookAheadM || 120;
@@ -295,6 +336,10 @@ export class RideMap extends EventTarget {
       this.camBearing = this.camBearing == null ? want : (this.camBearing + angleDelta(this.camBearing, want) * kb + 360) % 360;
       brg = this.camBearing;
     }
+    const center = this.map.getCenter();
+    if (Math.abs(this.camCenter[0] - center.lng) < 1e-8 && Math.abs(this.camCenter[1] - center.lat) < 1e-8
+        && Math.abs(angleDelta(this.map.getBearing(), brg)) < 0.001 && Math.abs(this.map.getPitch() - cfg.pitch) < 0.001
+        && Math.abs(this.map.getZoom() - zoomTarget) < 0.0001) return;
     const kz = 1 - Math.exp(-dt / 0.6);
     this.map.jumpTo({
       center: this.camCenter,

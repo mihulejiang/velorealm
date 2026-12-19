@@ -3,9 +3,9 @@
 import {
   parseWorkoutText, makeWorkout, importWorkoutFile, estimateWorkout, findWorkout, workoutToText,
   exportWorkoutZwo, exportWorkoutErg, exportWorkoutMrc,
-  stepsToBlocks, blocksToText, isLosslessInBlocks,
+  stepsToBlocks, blocksToText, isLosslessInBlocks, convertBlockUnit,
 } from './workout.js';
-import { planWeek, weekStart, addDays, newPlanId, rideDate, PLAN_TEMPLATES, applyPlanTemplate, copyWeekPlans } from './plan.js';
+import { planWeek, pendingPlanFor, weekStart, addDays, newPlanId, rideDate, PLAN_TEMPLATES, applyPlanTemplate, copyWeekPlans } from './plan.js';
 import { isoDate, ftpOn, setFtpOn, hrBasis, hrZoneBpm, HR_ZONES } from './athlete.js';
 import { POWER_ZONES } from './ride.js';
 import { aggregateRides } from './analysis.js';
@@ -36,43 +36,68 @@ export function initTraining(ctx) {
   const r0 = (v) => (v == null ? '--' : String(Math.round(v)));
   const md = (date) => { const [, m, d] = date.split('-'); return `${+m}/${+d}`; };
 
-  function open(next = tab) {
-    ctx.closeOthers();
-    tab = next;
-    panel.classList.add('open');
-    render();
-  }
-  function close() {
-    if (!panel.classList.contains('open')) return;
-    panel.classList.remove('open');
-    ctx.onPanelClosed?.();
-  }
+  let revision = 0;
   const isOpen = () => panel.classList.contains('open');
-  function refresh() { if (isOpen()) render(); }
+  const draft = () => JSON.stringify([editing.name || '', editing.note || '', editing.text]);
+  async function leaveEditor() {
+    if (editing && editing.original !== draft()) {
+      const ok = await ctx.confirmDialog({
+        title: t`放弃未保存的修改？`, body: t`离开后将丢失刚才编辑的课表内容。`,
+        okText: t`放弃修改`, danger: true,
+      });
+      if (!ok) return false;
+    }
+    editing = null;
+    return true;
+  }
+  async function open(next = 'plan') {
+    if (editing && !(await leaveEditor())) return false;
+    if (next === 'plan' && !isOpen()) monday = weekStart(isoDate());
+    tab = next;
+    panel.inert = false;
+    panel.classList.add('open');
+    ctx.closeOthers();
+    body.scrollTop = 0;
+    await render();
+    if (isOpen()) $('trainTabs').querySelector('.active')?.focus({ preventScroll: true });
+    return isOpen();
+  }
+  async function close() {
+    if (!isOpen()) return true;
+    if (editing && !(await leaveEditor())) return false;
+    revision++;
+    panel.classList.remove('open');
+    panel.inert = true;
+    ctx.onPanelClosed?.();
+    $('btnTraining').focus({ preventScroll: true });
+    return true;
+  }
+  function refresh() { if (isOpen() && !editing) render(); }
 
   $('btnTraining').onclick = (e) => { e.stopPropagation(); isOpen() ? close() : open(); };
   $('btnTrainClose').onclick = close;
   $('trainTabs').addEventListener('click', async (e) => {
     const next = e.target.closest('[data-tab]')?.dataset.tab;
-    if (!next || next === tab) return;
-    if (editing) {
-      const ok = await ctx.confirmDialog({ title: t`放弃未保存的修改？`, body: t`当前课表编辑内容尚未保存，切换标签会丢失这些修改。`, okText: t`放弃修改`, danger: true });
-      if (!ok) return;
-    }
-    editing = null; tab = next; render();
+    if (!next || next === tab || (editing && !(await leaveEditor()))) return;
+    tab = next;
+    body.scrollTop = 0;
+    render();
   });
 
   async function render() {
+    const current = ++revision;
+    body.classList.toggle('is-editing', !!editing);
     document.querySelectorAll('#trainTabs [data-tab]').forEach((b) => {
       const active = b.dataset.tab === tab;
       b.classList.toggle('active', active);
       b.setAttribute('aria-selected', active ? 'true' : 'false');
     });
     try {
-      if (tab === 'plan') await renderPlan();
+      if (tab === 'plan') await renderPlan(current);
       else if (tab === 'library') editing ? renderEditor() : renderLibrary();
-      else await renderAthlete();
+      else await renderAthlete(current);
     } catch (e) {
+      if (current !== revision) return;
       body.innerHTML = `<p class="empty">${t`读取失败：${esc(e.message)}`}</p>`;
       ctx.log('err', t`训练面板：${e.message}`);
     }
@@ -87,8 +112,37 @@ export function initTraining(ctx) {
       + (mine.length ? `<optgroup label="${t`我的课表`}">${mine.map(opt).join('')}</optgroup>` : '');
   };
 
-  async function renderPlan() {
+  function todayHtml(plans, rides) {
+    const pending = pendingPlanFor(isoDate(), plans, rides, state.library);
+    const today = pending && findWorkout(pending.workoutId, state.library);
+    const selected = state.wk && !state.wk.done && !state.ride?.finished ? state.wk.workout : null;
+    const card = (w, active) => {
+      const est = estimate(w);
+      return `<button class="training-choice${active ? ' chosen' : ''}" data-id="${esc(w.id)}" data-l="ride">
+        <span><b>${esc(w.name)}</b><small>${fmtTime(est.total)} · TSS ${r0(est.tss)}</small></span>
+        <span class="wk-strip">${ctx.stripHtml(w.steps, settings.ftp)}</span>
+        <span data-icon="${active ? 'check' : 'chevron-right'}" data-size="16"></span>
+      </button>`;
+    };
+    let choices;
+    if (today || selected) choices = today?.id === selected?.id ? [selected] : [today, selected].filter(Boolean);
+    else {
+      const recent = rides.filter((r) => !r.simulated && r.workout?.id)
+        .sort((a, b) => b.startWall.localeCompare(a.startWall)).map((r) => r.workout.id);
+      choices = [...new Set([...recent, ...state.library.map((w) => w.id)])]
+        .map((id) => findWorkout(id, state.library)).filter(Boolean).slice(0, 3);
+    }
+    const heading = today ? t`今日计划` : selected ? t`当前课表` : t`常用课表`;
+    return `<div class="training-picks">
+      <h3>${heading}</h3>
+      <div class="training-choices">${choices.map((w) => card(w, selected?.id === w.id)).join('')}</div>
+      ${selected ? `<button class="btn sm" data-l="clear">${t`取消课表`}</button>` : ''}
+    </div>`;
+  }
+
+  async function renderPlan(current) {
     const [plans, rides] = await Promise.all([store.listPlans(), store.listHistory()]);
+    if (current !== revision) return;
     const wk = planWeek({ monday, plans, rides, library: state.library, ftpHistory: settings.ftpHistory, ftp: settings.ftp });
     const today = isoDate();
     const tot = wk.totals;
@@ -100,14 +154,14 @@ export function initTraining(ctx) {
           ? t`已跳过`
           : ride
             ? `<span data-icon="check" data-size="12"></span>${makeup ? t`已补练` : linked ? t`已关联` : t`已完成`}`
-            : status === 'missed' ? t`未完成` : d.date === today ? t`今天` : '';
+            : status === 'missed' ? t`未完成` : '';
         return `<div class="p-item ${status}" draggable="${ride ? 'false' : 'true'}" data-plan="${esc(plan.id)}" data-date="${esc(plan.date)}" data-wid="${esc(plan.workoutId)}" ${ride ? `data-ride="${encodeURIComponent(ride.id)}"` : ''} title="${ride ? t`已完成或已关联骑行的计划不可拖动` : t`拖动可改期到本周其他日期`}">
           <div class="p-top"><span class="p-name" title="${esc(workout?.note || '')}">${workout ? esc(workout.name) : t`（课表已删除）`}</span><span class="p-status">${statusTxt}</span></div>
-          ${workout ? `<div class="wk-strip mini">${ctx.stripHtml(workout.steps, d.ftp)}</div>` : ''}
+          ${workout ? `<div class="wk-strip plan-preview">${ctx.stripHtml(workout.steps, d.ftp)}</div>` : ''}
           <div class="p-meta">${est ? `${fmtTime(est.total)} · TSS ${r0(est.tss)}` : ''}${load ? ` · ${t`实际 ${r0(load.tss)}`}` : ''}</div>
           ${plan.note ? `<div class="p-note" title="${esc(plan.note)}">${esc(plan.note)}</div>` : ''}
           <div class="p-acts">
-            ${workout && !ride && !skipped ? `<button class="mini txt" data-pa="ride" title="${t`选为当前训练`}">${t`骑这个`}</button>` : ''}
+            ${workout && !ride && !skipped && (state.wk?.done || state.wk?.workout.id !== workout.id) ? `<button class="mini txt" data-pa="ride" title="${t`选为当前训练`}">${t`骑这个`}</button>` : ''}
             ${ride ? `<button class="mini txt" data-pa="view" title="${t`查看这次骑行的统计与完成情况`}">${t`查看`}</button>` : ''}
             ${linked ? `<button class="mini txt" data-pa="unlink" title="${t`取消手动关联的骑行记录`}">${t`解绑`}</button>` : (!ride && !skipped ? `<button class="mini" data-pa="link" title="${t`手动关联一条已完成骑行（补练）`}" aria-label="${t`关联已完成骑行`}"><span data-icon="link" data-size="12"></span></button>` : '')}
             <button class="mini" data-pa="note" title="${plan.note ? t`编辑计划备注` : t`添加计划备注`}" aria-label="${t`编辑计划备注`}"><span data-icon="message-square" data-size="12"></span></button>
@@ -124,7 +178,7 @@ export function initTraining(ctx) {
         <select class="p-add select-input" data-date="${esc(d.date)}" title="${t`在这天安排课表`}" aria-label="${t`在 ${esc(d.date)} 安排课表`}"><option value="">${t`＋ 安排课表`}</option>${opts}</select>
       </div>`;
     };
-    body.innerHTML = `<div class="plan-head">
+    body.innerHTML = `${todayHtml(plans, rides)}<div class="plan-head">
         <div class="week-nav">
           <button class="icon-btn" data-p="prev" title="${t`上一周`}"><span data-icon="chevron-left"></span></button>
           <button class="pill" data-p="today">${t`本周`}</button>
@@ -141,7 +195,12 @@ export function initTraining(ctx) {
         </div>
       </div>
       <div class="week-grid">${wk.days.map(day).join('')}</div>
-      <p class="hint">${t`可拖动计划卡片跨日改期；TSS 按当天生效的 FTP 估算。完整的长期体能曲线（CTL / ATL / TSB）请在 VeloTrace 查看。`}</p>`;
+      ${tot.plannedN ? `<p class="hint">${t`拖动计划可改期，TSS 按当天 FTP 估算。`}</p>` : ''}`;
+  }
+
+  async function refreshPlan() {
+    await ctx.onPlansChanged();
+    if (isOpen() && !editing) await render();
   }
 
   // 周计划条目 HTML5 拖拽改期（已完成或已关联骑行的条目禁止拖动）
@@ -193,8 +252,7 @@ export function initTraining(ctx) {
     await store.putPlan({ ...plan, date: targetDate });
     ctx.toast(t`已改期到 ${targetDate}`);
     ctx.log('info', t`计划改期：${plan.date} → ${targetDate}`);
-    await render();
-    ctx.onPlansChanged();
+    await refreshPlan();
   });
 
   async function openPlanTemplateDialog() {
@@ -242,8 +300,7 @@ export function initTraining(ctx) {
     monday = weekStart(res.start);
     ctx.toast(t`已生成「${tpl?.name || t`训练计划`}」（${generated.length} 次训练，起始周 ${monday}）`, 'ok', 4500);
     ctx.log('info', t`套用多周模板 ${tpl?.name}：起始 ${monday}，生成 ${generated.length} 条计划`);
-    await render();
-    ctx.onPlansChanged();
+    await refreshPlan();
   }
 
   async function handleCopyWeekToNext() {
@@ -269,8 +326,7 @@ export function initTraining(ctx) {
     monday = nextMon;
     ctx.toast(t`已复制 ${copied.length} 条计划到下周（${md(nextMon)} 起）`);
     ctx.log('info', t`复制整周计划：${addDays(nextMon, -7)} → ${nextMon}（${copied.length} 条）`);
-    await render();
-    ctx.onPlansChanged();
+    await refreshPlan();
   }
 
   body.addEventListener('change', async (e) => {
@@ -279,8 +335,7 @@ export function initTraining(ctx) {
       const date = sel.dataset.date, workoutId = sel.value;
       await store.putPlan({ id: newPlanId(), date, workoutId, order: Date.now() });
       ctx.log('info', t`已安排 ${date}：${findWorkout(workoutId, state.library)?.name}`);
-      await render();
-      ctx.onPlansChanged();
+      await refreshPlan();
       return;
     }
     const dateIn = e.target.closest('input.l-date');
@@ -293,7 +348,7 @@ export function initTraining(ctx) {
       dateIn.classList.remove('visible');
       dateIn.setAttribute('aria-hidden', 'true');
       dateIn.tabIndex = -1;
-      ctx.onPlansChanged();
+      await refreshPlan();
       return;
     }
     const ath = e.target.closest('[data-ath]');
@@ -310,8 +365,20 @@ export function initTraining(ctx) {
   });
 
   body.addEventListener('click', async (e) => {
+    for (const menu of body.querySelectorAll('.lib-formats[open]')) {
+      if (!menu.querySelector('summary').contains(e.target)) menu.open = false;
+    }
     const btn = e.target.closest('button');
     if (!btn) return;
+    if (btn.dataset.line && $('edText')) {
+      const editor = $('edText');
+      const lines = editor.value.split('\n');
+      const index = Number(btn.dataset.line) - 1;
+      const start = lines.slice(0, index).reduce((n, line) => n + line.length + 1, 0);
+      editor.focus();
+      editor.setSelectionRange(start, start + lines[index].length);
+      return;
+    }
     // 计划
     if (btn.dataset.p) {
       if (btn.dataset.p === 'template') { await openPlanTemplateDialog(); return; }
@@ -323,8 +390,7 @@ export function initTraining(ctx) {
     const item = btn.closest('.p-item');
     if (btn.dataset.pa === 'del' && item) {
       await store.deletePlan(item.dataset.plan);
-      await render();
-      ctx.onPlansChanged();
+      await refreshPlan();
       return;
     }
     if (btn.dataset.pa === 'skip' && item) {
@@ -333,8 +399,7 @@ export function initTraining(ctx) {
       if (plan) {
         await store.putPlan({ ...plan, skipped: !plan.skipped });
         ctx.toast(plan.skipped ? t`已恢复计划` : t`已标记为跳过/休息`);
-        await render();
-        ctx.onPlansChanged();
+        await refreshPlan();
       }
       return;
     }
@@ -359,7 +424,7 @@ export function initTraining(ctx) {
       const [plans, rides] = await Promise.all([store.listPlans(), store.listHistory()]);
       const plan = plans.find((p) => p.id === item.dataset.plan);
       if (!plan) return;
-      const recentRides = rides.slice().sort((a, b) => b.startWall.localeCompare(a.startWall)).slice(0, 30);
+      const recentRides = rides.filter((r) => !r.simulated).sort((a, b) => b.startWall.localeCompare(a.startWall)).slice(0, 30);
       if (!recentRides.length) { ctx.toast(t`暂无可关联的历史骑行记录`, 'warn'); return; }
       const options = recentRides.map((r) => {
         const dt = rideDate(r);
@@ -377,8 +442,7 @@ export function initTraining(ctx) {
       if (!res?.rideId) return;
       await store.putPlan({ ...plan, skipped: false, linkedRideId: res.rideId });
       ctx.toast(t`已关联骑行记录`);
-      await render();
-      ctx.onPlansChanged();
+      await refreshPlan();
       return;
     }
     if (btn.dataset.pa === 'unlink' && item) {
@@ -389,8 +453,7 @@ export function initTraining(ctx) {
         delete next.linkedRideId;
         await store.putPlan(next);
         ctx.toast(t`已解除关联`);
-        await render();
-        ctx.onPlansChanged();
+        await refreshPlan();
       }
       return;
     }
@@ -398,7 +461,7 @@ export function initTraining(ctx) {
     const rideId = (btn.dataset.pa === 'view' ? item : btn).dataset?.ride;
     if (rideId) {
       const rec = (await store.listHistory()).find((r) => r.id === decodeURIComponent(rideId));
-      if (rec) { close(); ctx.showRecord(rec); }
+      if (rec) ctx.showRecord(rec);
       return;
     }
     // 课表库
@@ -410,6 +473,7 @@ export function initTraining(ctx) {
       render();
       return;
     }
+    if (l === 'clear') { await useWorkout(''); return; }
     if (l === 'import') { $('wkFile').click(); return; }
     if (l === 'ride' && row) { await useWorkout(row.dataset.id); return; }
     if (l === 'plan' && row) {
@@ -502,9 +566,7 @@ export function initTraining(ctx) {
       else if (kind === 'ramp') editing.blocks.push({ type: 'ramp', dur: 600, unit: 'pct', a: 50, b: 75, label: t`斜坡热身`, intensity: 'warmup', cad: '', cue: '' });
       else if (kind === 'intervals') editing.blocks.push({ type: 'intervals', reps: 4, unit: 'pct', onDur: 180, onPct: 110, onLabel: t`高强度`, onCad: '95', offDur: 180, offPct: 55, offLabel: t`恢复`, offCad: '', cue: '' });
       else if (kind === 'free') editing.blocks.push({ type: 'free', dur: 600, label: t`自由骑`, intensity: 'active', cad: '', cue: '' });
-      editing.blocksDirty = true;
-      editing.text = blocksToText(editing.blocks);
-      render();
+      redrawBlocks(editing.blocks.length - 1, 'add');
       return;
     }
     if (btn.dataset.blkAct && editing) {
@@ -514,17 +576,17 @@ export function initTraining(ctx) {
       if (act === 'del') {
         if (editing.blocks.length <= 1) { ctx.toast(t`至少保留一个步骤`, 'warn'); return; }
         editing.blocks.splice(idx, 1);
+        btn.closest('[data-blk-idx]').remove();
       } else if (act === 'up' && idx > 0) {
         [editing.blocks[idx - 1], editing.blocks[idx]] = [editing.blocks[idx], editing.blocks[idx - 1]];
       } else if (act === 'down' && idx < editing.blocks.length - 1) {
         [editing.blocks[idx], editing.blocks[idx + 1]] = [editing.blocks[idx + 1], editing.blocks[idx]];
       }
-      editing.blocksDirty = true;
-      editing.text = blocksToText(editing.blocks);
-      render();
+      const next = act === 'up' ? idx - 1 : act === 'down' ? idx + 1 : Math.min(idx, editing.blocks.length - 1);
+      redrawBlocks(next, act);
       return;
     }
-    if (l === 'cancel') { editing = null; render(); return; }
+    if (l === 'cancel') { if (await leaveEditor()) render(); return; }
     if (l === 'save') { await saveEditor(); return; }
     // 运动员
     if (btn.dataset.a === 'vt-sync') { await ctx.syncFromVeloTrace?.(); return; }
@@ -541,17 +603,21 @@ export function initTraining(ctx) {
   });
 
   async function useWorkout(id) {
-    if (state.ride?.started && !state.ride.finished) {
+    const next = findWorkout(id, state.library);
+    if (id && !next) return false;
+    if (next && !state.wk?.done && state.wk?.workout.id === id) return close();
+    if (state.ride?.started && !state.ride.finished && state.wk && !state.wk.done) {
       const ok = await ctx.confirmDialog({
-        title: t`切换训练课表？`,
-        body: t`当前正在骑行，切换后新课表将从现在重新开始计时。`,
-        okText: t`切换课表`,
+        title: next ? t`切换训练课表？` : t`取消当前课表？`,
+        body: next ? t`保留已骑步骤，从现在开始新课表。` : t`保留已骑步骤，恢复坡度模拟。`,
+        okText: next ? t`切换课表` : t`取消课表`,
       });
-      if (!ok) return;
+      if (!ok) return false;
     }
+    if (!(await close())) return false;
     ctx.selectWorkout(id);
-    close();
-    ctx.toast(t`已选用：${findWorkout(id, state.library)?.name}`);
+    ctx.toast(next ? t`已选用：${next.name}` : t`已取消训练，恢复坡度模拟`);
+    return true;
   }
 
   function downloadWorkoutFormat(workout, fmt) {
@@ -581,13 +647,15 @@ export function initTraining(ctx) {
         </div>
         <div class="wk-strip">${ctx.stripHtml(w.steps, settings.ftp)}</div>
         <div class="lib-acts">
-          <button class="btn sm primary" data-l="ride">${t`骑这个`}</button>
+          ${settings.workout === w.id && !state.wk?.done
+            ? `<button class="btn sm" data-l="clear">${t`取消课表`}</button>`
+            : `<button class="btn sm primary" data-l="ride">${t`骑这个`}</button>`}
           <button class="btn sm" data-l="plan" title="${t`安排到某一天`}"><span data-icon="calendar" data-size="14"></span>${t`安排`}</button><input type="date" class="l-date text-input" tabindex="-1" aria-hidden="true" aria-label="${t`选择安排日期`}">
-          <span class="lib-exp">
+          <details class="lib-formats"><summary title="${t`导出课表`}" aria-label="${t`导出课表`}"><span data-icon="download" data-size="14"></span></summary><span class="lib-exp">
             <button class="mini" data-l="exp-zwo" title="${t`导出 Zwift .zwo`}">ZWO</button>
             <button class="mini" data-l="exp-erg" title="${t`按当前 FTP 导出 .erg`}">ERG</button>
             <button class="mini" data-l="exp-mrc" title="${t`按 %FTP 导出 .mrc`}">MRC</button>
-          </span>
+          </span></details>
           <button class="icon-btn" data-l="edit" title="${w.builtin ? t`另存一份再编辑` : t`编辑`}" aria-label="${w.builtin ? t`另存一份再编辑` : t`编辑`}"><span data-icon="pencil" data-size="14"></span></button>
           <button class="icon-btn" data-l="copy" title="${t`复制课表文本（可发给 AI 或别处）`}" aria-label="${t`复制课表文本`}"><span data-icon="copy" data-size="14"></span></button>
           ${w.builtin ? '' : `<button class="icon-btn danger" data-l="del" title="${t`删除`}" aria-label="${t`删除课表`}"><span data-icon="trash" data-size="14"></span></button>`}
@@ -599,7 +667,8 @@ export function initTraining(ctx) {
         <button class="btn sm" data-l="import"><span data-icon="upload" data-size="14"></span>${t`导入文件`}</button>
         <span class="hint">${t`支持 Zwift .zwo、.erg、.mrc 和文本语法；按 FTP ${settings.ftp} W 预估`}</span>
       </div>
-      <div class="lib-list">${state.library.map(row).join('')}</div>`;
+      <div id="wkImportError" class="ed-errors" role="alert" hidden></div>
+      <div class="lib-list">${[...state.library].sort((a, b) => Number(!!a.builtin) - Number(!!b.builtin)).map(row).join('')}</div>`;
   }
 
   $('wkFile').onchange = async (e) => {
@@ -613,12 +682,43 @@ export function initTraining(ctx) {
       await ctx.loadLibrary();
       ctx.log('info', t`已导入课表 ${w.name}：${w.steps.length} 步，${fmtTime(w.steps.reduce((a, s) => a + s.dur, 0))}`);
       ctx.toast(t`已导入 ${w.name}`);
-      tab = 'library'; editing = null; render();
+      if (tab === 'library' && !editing) render();
     } catch (err) {
       ctx.log('err', t`导入课表失败：${err.message}`);
-      ctx.toast(t`导入失败：${err.message}`, 'err', 6000);
+      const error = $('wkImportError');
+      if (error) {
+        error.hidden = false;
+        error.textContent = t`导入失败：${file.name} · ${err.message}`;
+        error.scrollIntoView({ block: 'nearest' });
+      } else ctx.toast(t`导入失败：${err.message}`, 'err', 6000);
     }
   };
+
+  // 仅修改受影响的节点，保留预览、名称、滚动位置和编辑焦点。
+  function redrawBlocks(idx, action) {
+    const list = $('blkList');
+    const blocks = editing.blocks;
+    const scroll = list.scrollTop;
+    if (action === 'add') list.insertAdjacentHTML('beforeend', blockCardHtml(blocks[idx], idx, blocks.length));
+    if (action === 'up') list.insertBefore(list.children[idx + 1], list.children[idx]);
+    if (action === 'down') list.insertBefore(list.children[idx], list.children[idx - 1]);
+    if (action === 'unit') list.children[idx].outerHTML = blockCardHtml(blocks[idx], idx, blocks.length);
+    [...list.children].forEach((card, i) => {
+      card.dataset.blkIdx = String(i);
+      card.querySelector('.blk-idx').textContent = '#' + (i + 1);
+      card.querySelector('[data-blk-act="up"]').disabled = i === 0;
+      card.querySelector('[data-blk-act="down"]').disabled = i === blocks.length - 1;
+    });
+    const current = list.children[idx];
+    if (action === 'add' || action === 'unit') ctx.hydrateIcons(current);
+    editing.blocksDirty = true;
+    editing.text = blocksToText(blocks);
+    editing.preview();
+    list.scrollTop = scroll;
+    const focus = action === 'unit' ? '[data-bf="unit"]' : `[data-blk-act="${action}"]:enabled`;
+    (current.querySelector(focus) || current.querySelector('input'))?.focus({ preventScroll: true });
+    if (action === 'add') current.scrollIntoView({ block: 'nearest' });
+  }
 
   function blockCardHtml(blk, idx, total) {
     const typeLabels = { steady: t`稳态`, ramp: t`斜坡`, intervals: t`间歇组`, free: t`自由骑` };
@@ -644,9 +744,9 @@ export function initTraining(ctx) {
           <label><span>${t`重复次数`}</span><input type="number" class="text-input sm" data-bf="reps" min="1" max="50" value="${esc(blk.reps)}"></label>
           ${unitSel}
           <label><span>${t`发力时长(分:秒)`}</span><div class="dur-pair"><input type="number" class="text-input sm" data-bf="onMin" min="0" max="180" value="${onM}"><em>${t`分`}</em><input type="number" class="text-input sm" data-bf="onSec" min="0" max="59" value="${onS}"><em>${t`秒`}</em></div></label>
-          <label><span>${t`发力强度(${uLbl})`}</span><input type="number" class="text-input sm" data-bf="onPct" min="10" max="${maxVal}" value="${esc(blk.onPct)}"></label>
+          <label><span>${t`发力强度(${uLbl})`}</span><input type="number" class="text-input sm" data-bf="onPct" min="10" max="${maxVal}" step="${unit === 'w' ? 1 : 0.1}" value="${esc(blk.onPct)}"></label>
           <label><span>${t`恢复时长(分:秒)`}</span><div class="dur-pair"><input type="number" class="text-input sm" data-bf="offMin" min="0" max="180" value="${offM}"><em>${t`分`}</em><input type="number" class="text-input sm" data-bf="offSec" min="0" max="59" value="${offS}"><em>${t`秒`}</em></div></label>
-          <label><span>${t`恢复强度(${uLbl})`}</span><input type="number" class="text-input sm" data-bf="offPct" min="10" max="${maxVal}" value="${esc(blk.offPct)}"></label>
+          <label><span>${t`恢复强度(${uLbl})`}</span><input type="number" class="text-input sm" data-bf="offPct" min="10" max="${maxVal}" step="${unit === 'w' ? 1 : 0.1}" value="${esc(blk.offPct)}"></label>
           <label><span>${t`发力踏频(rpm)`}</span><input type="text" class="text-input sm" data-bf="onCad" value="${esc(blk.onCad || '')}" placeholder="${t`如 95 或 90-100`}"></label>
           <label><span>${t`发力名称`}</span><input type="text" class="text-input sm" data-bf="onLabel" maxlength="24" value="${esc(blk.onLabel || '')}"></label>
           <label class="wide"><span>${t`骑行指导语（可选）`}</span><input type="text" class="text-input sm" data-bf="cue" maxlength="60" value="${esc(blk.cue || '')}" placeholder="${t`例如：保持核心稳定，高踏频输出`}"></label>
@@ -658,10 +758,10 @@ export function initTraining(ctx) {
       ? ''
       : blk.type === 'ramp'
         ? `${unitSel}
-           <label><span>${t`起始(${uLbl})`}</span><input type="number" class="text-input sm" data-bf="a" min="10" max="${maxVal}" value="${esc(blk.a)}"></label>
-           <label><span>${t`结束(${uLbl})`}</span><input type="number" class="text-input sm" data-bf="b" min="10" max="${maxVal}" value="${esc(blk.b)}"></label>`
+           <label><span>${t`起始(${uLbl})`}</span><input type="number" class="text-input sm" data-bf="a" min="10" max="${maxVal}" step="${unit === 'w' ? 1 : 0.1}" value="${esc(blk.a)}"></label>
+           <label><span>${t`结束(${uLbl})`}</span><input type="number" class="text-input sm" data-bf="b" min="10" max="${maxVal}" step="${unit === 'w' ? 1 : 0.1}" value="${esc(blk.b)}"></label>`
         : `${unitSel}
-           <label><span>${t`目标(${uLbl})`}</span><input type="number" class="text-input sm" data-bf="pct" min="10" max="${maxVal}" value="${esc(blk.pct)}"></label>`;
+           <label><span>${t`目标(${uLbl})`}</span><input type="number" class="text-input sm" data-bf="pct" min="10" max="${maxVal}" step="${unit === 'w' ? 1 : 0.1}" value="${esc(blk.pct)}"></label>`;
     return `<div class="blk-card" data-blk-idx="${idx}">${head}
       <div class="blk-grid">
         <label><span>${t`时长(分:秒)`}</span><div class="dur-pair"><input type="number" class="text-input sm" data-bf="durMin" min="0" max="240" value="${m}"><em>${t`分`}</em><input type="number" class="text-input sm" data-bf="durSec" min="0" max="59" value="${s}"><em>${t`秒`}</em></div></label>
@@ -674,6 +774,8 @@ export function initTraining(ctx) {
   }
 
   function renderEditor() {
+    const initial = editing.original === undefined;
+    editing.original ??= draft();
     if (!editing.mode) editing.mode = 'blocks';
     if (!editing.blocks) editing.blocks = stepsToBlocks(parseWorkoutText(editing.text).steps);
     const isBlocks = editing.mode === 'blocks';
@@ -723,12 +825,19 @@ export function initTraining(ctx) {
       if (dslPre) dslPre.textContent = editing.text;
       const { steps, errors } = parseWorkoutText(editing.text);
       const est = steps.length ? estimateWorkout({ steps }, settings.ftp) : null;
-      $('edPreview').innerHTML = (steps.length ? `<div class="wk-strip tall">${ctx.stripHtml(steps, settings.ftp)}</div>
+      const warnings = errors.map((x) => {
+        const message = x.line ? t`第 ${x.line} 行：${esc(x.msg)}` : esc(x.msg);
+        return x.line && !isBlocks ? `<button data-line="${x.line}">${message}</button>` : `<div>${message}</div>`;
+      }).join('');
+      $('edPreview').innerHTML = (warnings ? `<div class="ed-errors" role="alert">${warnings}</div>` : '') + (steps.length ? `<div class="wk-strip tall">${ctx.stripHtml(steps, settings.ftp)}</div>
           <div class="lib-meta">${t`${steps.length} 步 · ${fmtTime(est.total)} · IF ${est.if == null ? '--' : est.if.toFixed(2)} · TSS ${r0(est.tss)}（FTP ${settings.ftp} W）`}</div>
-          <ol class="ed-steps">${steps.map((s) => `<li><b>${fmtTime(s.dur)}</b> ${esc(s.label)} <em>${describe(s)}</em></li>`).join('')}</ol>` : '')
-        + (errors.length ? `<div class="ed-errors">${errors.map((x) => `<div>${x.line ? t`第 ${x.line} 行：${esc(x.msg)}` : esc(x.msg)}</div>`).join('')}</div>` : '');
+          <ol class="ed-steps">${steps.map((s) => `<li><b>${fmtTime(s.dur)}</b> ${esc(s.label)} <em>${describe(s)}</em></li>`).join('')}</ol>` : '');
     };
-    ['edName', 'edNote'].forEach((id) => $(id).addEventListener('input', preview));
+    editing.preview = preview;
+    for (const key of ['name', 'note']) {
+      const field = $(key === 'name' ? 'edName' : 'edNote');
+      field.addEventListener('input', () => { editing[key] = field.value; });
+    }
     if (!isBlocks) $('edText')?.addEventListener('input', preview);
     else {
       const onBlockEdit = (ev) => {
@@ -740,10 +849,14 @@ export function initTraining(ctx) {
         if (!blk) return;
         const f = inp.dataset.bf;
         if (f === 'unit') {
-          blk.unit = inp.value === 'w' ? 'w' : 'pct';
-          editing.blocksDirty = true;
-          editing.text = blocksToText(editing.blocks);
-          render();
+          if (ev.type !== 'change') return;
+          try {
+            editing.blocks[idx] = convertBlockUnit(blk, inp.value, settings.ftp);
+            redrawBlocks(idx, 'unit');
+          } catch (err) {
+            inp.value = blk.unit || 'pct';
+            ctx.toast(err.message, 'warn');
+          }
           return;
         }
         if (f === 'durMin' || f === 'durSec') {
@@ -771,6 +884,10 @@ export function initTraining(ctx) {
       $('blkList')?.addEventListener('change', onBlockEdit);
     }
     preview();
+    if (initial) {
+      body.scrollTop = 0;
+      $('edName').focus({ preventScroll: true });
+    }
   }
   function describe(s) {
     if (s.kind === 'free') return t`自由骑`;
@@ -803,8 +920,9 @@ export function initTraining(ctx) {
     ['restHr', t`静息心率`, 'bpm', 30, 100, ''],
     ['wPrimeKj', t`W′（无氧储备）`, 'kJ', 5, 40, t`用于 W′bal 曲线；常见 15–25 kJ`],
   ];
-  async function renderAthlete() {
+  async function renderAthlete(current) {
     const rides = await store.listHistory().catch(() => []);
+    if (current !== revision) return;
     const agg = aggregateRides(rides);
     const basis = hrBasis(settings);
     const hb = hrZoneBpm(basis);
@@ -905,5 +1023,5 @@ export function initTraining(ctx) {
     render();
   }
 
-  return { open, close, refresh, estimate, rideDate };
+  return { open, close, refresh, estimate, rideDate, useWorkout };
 }

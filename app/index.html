@@ -3,68 +3,57 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#111311">
+<meta name="theme-color" content="#0b0e13">
 <meta name="color-scheme" content="dark">
+<link rel="icon" href="data:,">
 <title>VeloRealm · 虚拟骑行</title>
 <link rel="stylesheet" href="vendor/maplibre/maplibre-gl.css">
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=5">
+<link rel="stylesheet" href="ride.css">
+<link rel="stylesheet" href="training.css">
+<link rel="stylesheet" href="routes.css">
 <!-- 3D 实景依赖的裸模块名解析到随包库（见 vendor/README.md），须在任何模块脚本之前 -->
 <script type="importmap">{"imports":{"three":"./vendor/three/three.module.js","postprocessing":"./vendor/postprocessing/index.js","three/examples/jsm/postprocessing/Pass.js":"./vendor/three/addons/postprocessing/Pass.js"}}</script>
 </head>
 <body>
-<!-- 液态玻璃折射滤镜（对标 VeloTrace LiquidGlassDefs；仅 Chromium 生效） -->
-<svg style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true" focusable="false">
-  <filter id="liquid-lens" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
-    <feImage id="liquidMap" x="0" y="0" width="100%" height="100%" preserveAspectRatio="none" result="map"/>
-    <feDisplacementMap in="SourceGraphic" in2="map" scale="30" xChannelSelector="R" yChannelSelector="G"/>
-  </filter>
-</svg>
 <div id="map"></div>
 <div id="scene3d" hidden><div class="scene3d-attr">© Esri, Maxar · © OpenStreetMap contributors · DEM: Mapzen Terrarium</div></div>
 <div class="vignette"></div>
 
-<!-- 顶部左：品牌、路线、设备 -->
-<header class="toolbar left glass glass-liquid">
-  <span class="brand"><span class="logo" aria-hidden="true"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="4.8,6.7 8.8,6 13.5,17.4 12,19.6"/><polygon points="14.7,4.7 19.2,3.9 13.5,15.7 12.2,12.6"/></svg></span>VeloRealm</span>
+<header class="ride-bar glass">
+  <div class="bar-group">
+    <span class="brand"><span class="logo" aria-hidden="true"><svg class="ic" width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="4.8,6.7 8.8,6 13.5,17.4 12,19.6"/><polygon points="14.7,4.7 19.2,3.9 13.5,15.7 12.2,12.6"/></svg></span>VeloRealm</span>
   <span class="divider"></span>
-  <label class="select-pill" title="选择路线">
-    <span data-icon="flag"></span>
-    <select id="routeSel" aria-label="选择路线"></select>
-    <span data-icon="chevron-down" class="chev"></span>
-  </label>
-  <button class="pill" id="btnRouteLib" title="打开路线库：查看爬坡剖面、PB、离线缓存与从 VeloTrace 导入实骑路线"><span data-icon="route"></span><span class="lbl">路线库</span></button>
-  <span class="divider"></span>
-  <button class="pill device" id="btnTrainer" title="连接蓝牙 FTMS 骑行台"><span class="status-dot"></span><span class="dev-ic" data-icon="bluetooth"></span><span class="lbl">骑行台</span></button>
+    <button class="pill" id="btnRouteLib" aria-haspopup="dialog" title="路线库"><span data-icon="route"></span><span id="routeName">路线库</span><span data-icon="chevron-down" data-size="14"></span></button>
+    <div class="menu-wrap">
+      <button id="btnDevices" class="pill" aria-controls="devicesMenu" aria-expanded="false"><span data-icon="bluetooth"></span><span id="deviceSummary">设备</span><i class="status-dot"></i></button>
+      <div class="menu" id="devicesMenu" inert>
+        <div class="menu-title">设备连接<small id="deviceSource"></small></div>
+<button class="pill device" id="btnTrainer" title="连接蓝牙 FTMS 骑行台"><span class="status-dot"></span><span class="dev-ic" data-icon="bluetooth"></span><span class="lbl">骑行台</span></button>
   <button class="pill device" id="btnHr" title="连接蓝牙心率带"><span class="status-dot"></span><span class="dev-ic" data-icon="heart"></span><span class="lbl">心率带</span></button>
   <button class="pill device" id="btnPm" title="连接独立蓝牙功率计（作为主功率源，保留骑行台控阻）"><span class="status-dot"></span><span class="dev-ic" data-icon="gauge"></span><span class="lbl">功率计</span></button>
   <button class="pill device" id="btnCsc" title="连接独立蓝牙踏频/速度计（CSC 0x1816）"><span class="status-dot"></span><span class="dev-ic" data-icon="repeat"></span><span class="lbl">踏频计</span></button>
   <button class="pill device" id="btnSim" title="没有骑行台时用键盘模拟"><span class="status-dot"></span><span class="dev-ic" data-icon="keyboard"></span><span class="lbl">键盘模拟</span></button>
-  <button class="pill vt-form-badge" id="vtFormBadge" hidden title="来自本机 VeloTrace 的当日体能状态（点击打开运动员页）"></button>
-</header>
-
-<!-- 顶部右：地图与设置 -->
-<nav class="toolbar right glass glass-liquid" aria-label="视图与工具">
+        <div class="menu-rule"></div>
+        <button class="menu-item" id="btnSpindown" title="通过 FTMS 0x13 校准骑行台功率/阻力精度"><span data-icon="wrench"></span>Spindown 校准…</button>
+        <button class="menu-item" id="btnLog"><span data-icon="terminal"></span>设备日志</button>
+      </div>
+    </div>
+    <button class="pill vt-form-badge" id="vtFormBadge" hidden title="来自本机 VeloTrace 的当日体能状态（点击打开运动员页）"></button>
+  </div>
   <div class="segmented" id="viewModes" role="radiogroup" aria-label="画面">
     <button data-view="map" role="radio" aria-checked="true" title="地图：卫星影像贴地形，可选第一人称、跟随、俯视、自由镜头（V 切换）"><span data-icon="globe"></span><span class="lbl">地图</span></button>
     <button data-view="scene3d" role="radio" aria-checked="false" title="3D 实景：按真实地形、卫星影像与 OSM 生成的第三人称场景（拖动环绕，滚轮远近，双击复位；V 切换）"><span data-icon="box"></span><span class="lbl">实景</span></button>
   </div>
-  <div class="segmented" id="camModes" role="radiogroup" aria-label="镜头">
-    <button data-mode="first-person" role="radio" aria-checked="false" title="第一人称贴地视角（74° 前瞻）"><span data-icon="eye"></span><span class="lbl">第一人称</span></button>
-    <button data-mode="chase" role="radio" aria-checked="true" title="跟随骑手（3D 追尾）"><span data-icon="video"></span><span class="lbl">跟随</span></button>
-    <button data-mode="overhead" role="radio" aria-checked="false" title="俯视跟随，北朝上"><span data-icon="compass"></span><span class="lbl">俯视</span></button>
-    <button data-mode="free" role="radio" aria-checked="false" title="自由浏览（拖动地图时自动切换）"><span data-icon="map"></span><span class="lbl">自由</span></button>
-  </div>
-  <button class="icon-btn" id="btn3d" title="3D 地形" aria-label="切换 3D 地形" aria-pressed="true"><span data-icon="mountain"></span></button>
-  <button class="icon-btn" id="btnTraining" title="训练：计划、课表库、运动员" aria-label="打开训练面板"><span data-icon="calendar"></span></button>
-  <button class="icon-btn" id="btnHistory" title="骑行记录" aria-label="打开骑行记录"><span data-icon="history"></span></button>
-  <div class="menu-wrap">
-    <button class="icon-btn" id="btnBasemap" title="底图" aria-label="切换地图底图" aria-haspopup="menu" aria-expanded="false"><span data-icon="layers"></span></button>
-    <div class="menu" id="basemapMenu" role="menu"></div>
-  </div>
-  <button class="icon-btn" id="btnShortcuts" title="快捷键帮助（?）" aria-label="打开快捷键帮助"><span data-icon="help-circle"></span></button>
-  <div class="menu-wrap">
-    <button class="icon-btn" id="btnSettings" title="骑行设置" aria-label="打开骑行设置" aria-haspopup="menu" aria-expanded="false"><span data-icon="settings-2"></span></button>
-    <div class="menu settings" id="settingsMenu">
+  <div class="bar-group bar-tools">
+    <button class="pill" id="btnTraining" title="训练：计划、课表库、运动员" aria-label="打开训练面板"><span data-icon="calendar"></span>训练</button>
+    <button class="pill" id="btnHistory" title="骑行记录" aria-label="打开骑行记录"><span data-icon="history"></span>记录</button>
+    <span class="divider"></span>
+    <div class="menu-wrap">
+      <button class="icon-btn" id="btnSettings" title="骑行设置" aria-label="打开骑行设置" aria-controls="settingsMenu" aria-expanded="false"><span data-icon="settings-2"></span></button>
+      <div class="menu settings" id="settingsMenu" inert>
+        <div class="menu-title">骑行设置</div>
+        <details open><summary>骑行与阻力</summary>
       <div class="field">
         <div class="field-head"><span>骑行台难度</span><b id="diffVal">50%</b></div>
         <input id="difficulty" type="range" min="0" max="100" step="10" value="50">
@@ -75,16 +64,18 @@
         <input id="descent" type="range" min="0" max="100" step="10" value="100">
         <p class="hint">下坡时再乘这个系数；0% 即下坡按平路给阻力</p>
       </div>
-      <div class="field">
-        <div class="field-head"><span>训练课表（ERG）</span></div>
-        <select id="workoutSel" class="select-input"></select>
-        <p class="hint">按课表锁定骑行台功率，路线照常前进；训练结束后恢复坡度模拟。课表与计划在顶栏“训练”里管理</p>
-      </div>
       <div class="field grid2">
         <label class="row"><span>体重</span><span class="num-input"><input id="riderKg" type="number" min="30" max="150" step="0.1" value="70"><em data-unit="weight">kg</em></span></label>
         <label class="row"><span>车重</span><span class="num-input"><input id="bikeKg" type="number" min="3" max="30" step="0.5" value="8"><em data-unit="weight">kg</em></span></label>
         <label class="row" id="lapsRow" title="只对环线路线生效"><span>圈数（环线）</span><span class="num-input"><input id="laps" type="number" min="1" max="20" value="1"><em>圈</em></span></label>
         <label class="row"><span>FTP</span><span class="num-input"><input id="ftp" type="number" min="50" max="600" value="200"><em>W</em></span></label>
+        <label class="row"><span>自动暂停（停踩且停下时停表）</span><input id="autoPause" type="checkbox" checked></label>
+        <label class="row"><span>领骑员 / 幽灵</span><select id="pacerMode" class="select-input compact-sel" aria-label="选择领骑员模式"><option value="off" data-i18n-en="Off">关闭</option><option value="pb">本路线 PB 幽灵</option><option value="wkg">目标 W/kg 领骑</option></select></label>
+        <label class="row" id="pacerWkgRow" hidden><span>领骑配速 <small id="pacerWattsHint">175 W</small></span><span class="num-input"><input id="pacerWkg" type="number" min="0.5" max="8" step="0.1" value="2.5"><em>W/kg</em></span></label>
+      </div>
+      </details>
+      <details><summary>显示与声音</summary>
+      <div class="field grid2">
         <label class="row" title="3 秒滑动平均可消除功率个位剧烈跳动；底层物理与导出文件仍记录真实瞬时功率"><span>功率 3 秒平滑</span><input id="powerSmooth" type="checkbox" checked></label>
         <label class="row" title="训练课表换段前 3-2-1 倒计时与换步提示音"><span>换段提示音</span><input id="audioOn" type="checkbox" checked></label>
         <div class="vol-row">
@@ -92,40 +83,65 @@
           <input id="audioVol" type="range" min="0" max="100" step="5" value="70">
         </div>
         <label class="row" title="使用系统中文语音播报课表换步目标、爬坡与剩余距离"><span>中文语音播报</span><input id="voiceOn" type="checkbox"></label>
-        <label class="row" title="在左侧功率卡片展示 NP、IF、TSS、做功 kJ 与 W′bal"><span>高阶实时 HUD</span><input id="advHudOn" type="checkbox" checked></label>
-        <label class="row"><span>自动暂停（停踩且停下时停表）</span><input id="autoPause" type="checkbox" checked></label>
-        <label class="row"><span>领骑员 / 幽灵</span><select id="pacerMode" class="select-input compact-sel" aria-label="选择领骑员模式"><option value="off" data-i18n-en="Off">关闭</option><option value="pb">本路线 PB 幽灵</option><option value="wkg">目标 W/kg 领骑</option></select></label>
-        <label class="row" id="pacerWkgRow" hidden><span>领骑配速 <small id="pacerWattsHint">175 W</small></span><span class="num-input"><input id="pacerWkg" type="number" min="0.5" max="8" step="0.1" value="2.5"><em>W/kg</em></span></label>
+        <label class="row" title="在右侧仪表展示 NP、IF、TSS、做功 kJ 与 W′bal"><span>高阶实时 HUD</span><input id="advHudOn" type="checkbox" checked></label>
         <label class="row" title="界面语言；切换后会刷新页面"><span>语言</span><select id="langSel" class="select-input compact-sel" aria-label="语言"><option value="zh">中文</option><option value="en">English</option></select></label>
         <label class="row" title="距离、海拔、速度与体重的显示单位；记录与导出文件始终为公制"><span>单位</span><select id="unitsSel" class="select-input compact-sel" aria-label="单位"><option value="metric">公制（km · m · kg）</option><option value="imperial">英制（mi · ft · lb）</option></select></label>
       </div>
-      <button class="menu-item" id="btnSpindown" title="通过 FTMS 0x13 校准骑行台功率/阻力精度"><span data-icon="wrench"></span>Spindown 校准…</button>
-      <button class="menu-item" id="btnPrecacheRoute" title="将当前路线沿线影像与 3D 地形瓦片缓存到本机，断网可骑"><span data-icon="hard-drive"></span>离线预缓存当前路线</button>
-      <button class="menu-item" id="btnClearTileCache" title="清理所有已缓存的离线地图与地形瓦片"><span data-icon="trash"></span>清理离线地图缓存 <small id="tileCacheSize" style="margin-left:auto"></small></button>
-      <button class="menu-item" id="btnImport" title="支持 GPX / TCX / FIT，可选强制 DEM 地形高程；全部在本机处理不上传"><span data-icon="upload"></span>导入路线（GPX / TCX / FIT）…</button>
-      <button class="menu-item" id="btnRenameRoute" hidden><span data-icon="pencil"></span>重命名导入路线…</button>
-      <button class="menu-item" id="btnReverseRoute" hidden><span data-icon="arrow-left-right"></span>反向骑行路线…</button>
-      <button class="menu-item" id="btnDelRoute" hidden><span data-icon="trash"></span>删除这条导入路线</button>
-      <input type="file" id="gpxFile" accept=".gpx,.tcx,.fit,application/gpx+xml,application/vnd.garmin.tcx+xml,application/vnd.ant.fit" hidden>
-      <input type="file" id="backupFile" accept=".json,application/json" hidden>
-      <button class="menu-item" id="btnBackup" title="导出或恢复本机全部设置、课表、计划、骑行记录和路线"><span data-icon="download"></span>数据备份与迁移…</button>
-      <button class="menu-item" id="btnIntervals" title="保存或移除 intervals.icu 的 API Key；完赛后可一键上传 FIT"><span data-icon="upload"></span>连接 intervals.icu…</button>
-      <button class="menu-item" id="btnLog"><span data-icon="terminal"></span>设备日志</button>
+        </details>
+        <details><summary>数据与连接</summary>
+          <button class="menu-item" id="btnIntervals" title="保存或移除 intervals.icu 的 API Key；完赛后可一键上传 FIT"><span data-icon="upload"></span>连接 intervals.icu…</button>
+          <button class="menu-item" id="btnBackup" title="导出或恢复本机全部设置、课表、计划、骑行记录和路线"><span data-icon="download"></span>数据备份与迁移…</button>
+          <button class="menu-item" id="btnPrecacheRoute" title="将当前路线沿线影像与 3D 地形瓦片缓存到本机，断网可骑"><span data-icon="hard-drive"></span>离线预缓存当前路线</button>
+          <button class="menu-item" id="btnClearTileCache" title="清理所有已缓存的离线地图与地形瓦片"><span data-icon="trash"></span>清理离线地图缓存 <small id="tileCacheSize" style="margin-left:auto"></small></button>
+        </details>
+        <button class="menu-item" id="btnShortcuts"><span data-icon="keyboard"></span>快捷键帮助<kbd>?</kbd></button>
+      </div>
     </div>
   </div>
-</nav>
+</header>
+<select id="routeSel" hidden aria-label="选择路线"></select>
+<select id="workoutSel" hidden aria-label="训练课表"></select>
+<input type="file" id="gpxFile" accept=".gpx,.tcx,.fit,application/gpx+xml,application/vnd.garmin.tcx+xml,application/vnd.ant.fit" hidden>
+<input type="file" id="backupFile" accept=".json,application/json" hidden>
 
-<!-- 顶部居中提示栈：加载指示、待出发提示与 Toast 顺序堆叠不碰撞 -->
-<div class="top-notices">
-  <div class="status-stack">
-    <div class="loading-badge glass show" id="loadingBadge"><span class="spin" data-icon="loader-2" data-size="14"></span><span id="loadingText">正在加载路线与 3D 地形…</span></div>
-    <div class="ready-banner glass" id="readyBanner"><span class="status-dot"></span><span id="readyText"></span><button class="mini txt" id="btnReadyGuide">查看说明</button></div>
+<div class="view-tools menu-wrap">
+  <button class="pill glass" id="btnViewTools" aria-controls="viewMenu" aria-expanded="false"><span data-icon="video"></span><span id="viewLabel">视角</span><span data-icon="chevron-down" data-size="13"></span></button>
+  <div class="menu" id="viewMenu" inert>
+    <div id="mapTools">
+  <div class="segmented" id="camModes" role="radiogroup" aria-label="镜头">
+    <button data-mode="first-person" role="radio" aria-checked="false" title="第一人称贴地视角（74° 前瞻）"><span data-icon="eye"></span><span class="lbl">第一人称</span></button>
+    <button data-mode="chase" role="radio" aria-checked="true" title="跟随骑手（3D 追尾）"><span data-icon="video"></span><span class="lbl">跟随</span></button>
+    <button data-mode="overhead" role="radio" aria-checked="false" title="俯视跟随，北朝上"><span data-icon="compass"></span><span class="lbl">俯视</span></button>
+    <button data-mode="free" role="radio" aria-checked="false" title="自由浏览（拖动地图时自动切换）"><span data-icon="map"></span><span class="lbl">自由</span></button>
   </div>
-  <div class="toasts" id="toasts" role="status" aria-live="polite" aria-atomic="false"></div>
+      <div class="menu-rule"></div>
+      <button class="menu-item" id="btn3d" title="3D 地形" aria-label="切换 3D 地形" aria-pressed="true"><span data-icon="mountain"></span>3D 地形</button>
+      <div class="menu-title">底图</div>
+      <div id="basemapMenu"></div>
+    </div>
+    <div id="sceneTools" hidden>
+      <button class="menu-item" id="btnResetCamera"><span data-icon="rotate-ccw"></span>恢复追尾视角</button>
+      <p class="hint">拖动环绕 · 滚轮缩放 · 双击复位</p>
+    </div>
+  </div>
+</div>
+<div class="ready-card glass" id="readyBanner" hidden>
+  <strong id="readyTitle"></strong>
+  <span id="readyText"></span>
+  <div class="ready-actions">
+    <button class="btn primary" id="readyConnect"><span data-icon="bluetooth"></span>连接骑行台</button>
+    <button class="btn" id="readySim"><span data-icon="keyboard"></span>模拟试骑</button>
+  </div>
+</div>
+<div class="top-notices">
+  <div class="status-stack" role="status">
+    <div class="loading-badge glass show" id="loadingBadge"><span class="spin" data-icon="loader-2" data-size="14"></span><span id="loadingText">正在加载路线与 3D 地形…</span></div>
+  </div>
+  <div class="toasts" id="toasts" role="status" aria-live="polite" aria-atomic="true"></div>
 </div>
 
 <!-- 计时段 -->
-<div class="segment-pill glass glass-liquid" id="segPill">
+<div class="segment-pill glass" id="segPill">
   <span data-icon="timer" class="seg-ic"></span>
   <div><div class="eyebrow" id="segName"></div><div class="seg-main" id="segMain"></div></div>
 </div>
@@ -142,7 +158,7 @@
   <div class="sub"><span id="mWkg">0.0</span><span class="unit">W/kg</span><span class="sep">·</span><span class="unit">均</span><span id="mAvgP">0</span><span class="unit">W</span></div>
   <div class="workout" id="wkBox">
     <div class="wk-head"><span class="eyebrow"><span data-icon="dumbbell" data-size="12"></span><span id="wkName"></span></span><span class="eyebrow" id="wkLeft"></span></div>
-    <div class="wk-main"><span class="wk-target"><b id="wkTarget">--</b><em id="wkTargetLbl">W 目标</em></span><span class="wk-step" id="wkStep"></span></div>
+    <div class="wk-main"><span class="wk-target"><b id="wkTarget">--</b><em id="wkTargetLbl">W 目标</em></span><span class="wk-step" id="wkStep"><span id="wkStepName"></span><b id="wkStepTime"></b></span></div>
     <div class="wk-sub"><span id="wkStepAvg"></span><span class="wk-cad" id="wkCad"></span></div>
     <div class="wk-cue" id="wkCue" hidden></div>
     <div class="wk-strip" id="wkStrip"></div>
@@ -153,11 +169,14 @@
         <b id="wkScale" title="训练强度（按课表目标的百分比）">100%</b>
         <button class="mini" data-wk="up" title="强度 +5%（键盘 ] 微调 +1%，Shift+] 调 +5%）" aria-label="提高强度"><span data-icon="plus" data-size="13"></span></button>
       </div>
-      <div class="wk-ctrl-group">
-        <button class="mini" data-wk="audio" id="wkAudio" title="换段倒计时提示音" aria-label="切换换段提示音"><span data-icon="volume-2" data-size="13"></span></button>
+      <div class="menu-wrap">
+        <button class="mini txt" id="btnWorkoutMore" aria-controls="workoutMenu" aria-expanded="false">更多<span data-icon="chevron-down" data-size="12"></span></button>
+        <div class="menu" id="workoutMenu" inert>
+        <button class="mini" data-wk="audio" id="wkAudio" title="换段倒计时提示音" aria-label="切换换段提示音"><span data-icon="volume-2" data-size="13"></span>换段提示音</button>
         <button class="mini txt" data-wk="mode" id="wkMode" title="ERG：骑行台锁定目标功率；坡度：按路线坡度给阻力，目标由你自己控制">ERG</button>
-        <button class="mini txt" data-wk="extend" title="当前步骤延长 1 分钟">+1′</button>
-        <button class="mini" data-wk="skip" title="跳过当前步骤" aria-label="跳过当前步骤"><span data-icon="skip-forward" data-size="13"></span></button>
+        <button class="mini txt" data-wk="extend" title="当前步骤延长 1 分钟">延长 1 分钟</button>
+        <button class="mini" data-wk="skip" title="跳过当前步骤" aria-label="跳过当前步骤"><span data-icon="skip-forward" data-size="13"></span>跳过当前步骤</button>
+        </div>
       </div>
     </div>
   </div>
@@ -166,22 +185,6 @@
     <div class="kpi"><span class="eyebrow"><i class="swatch hr"></i>心率</span><span><b id="mHr">--</b><em>bpm</em></span></div>
     <div class="kpi"><span class="eyebrow"><i class="swatch spd"></i>速度</span><span><b id="mSpeed">0.0</b><em data-unit="speed">km/h</em></span></div>
     <div class="kpi"><span class="eyebrow"><i class="swatch ele"></i>海拔</span><span><b id="mEle">0</b><em data-unit="ele">m</em></span></div>
-  </div>
-  <div class="adv-hud" id="advHud">
-    <div class="adv-hud-head">
-      <span class="eyebrow">实时负荷</span>
-      <button class="mode-chip" id="btnAdvHudToggle" title="折叠或展开实时高阶指标（NP/IF/TSS/kJ/W′bal）">收起</button>
-    </div>
-    <div class="adv-hud-grid" id="advHudGrid">
-      <div class="adv-cell" title="标准化功率（需满 30 秒）"><span>NP</span><b id="hudNp">--</b></div>
-      <div class="adv-cell" title="强度系数 IF = NP / FTP"><span>IF</span><b id="hudIf">--</b></div>
-      <div class="adv-cell" title="实时训练负荷 TSS"><span>TSS</span><b id="hudTss">--</b></div>
-      <div class="adv-cell" title="累计机械做功"><span>做功</span><b id="hudKj">0</b></div>
-      <div class="adv-cell wide" id="hudWbalCell" title="无氧能量储备余量 W′bal">
-        <div class="wbal-row"><span>W′bal</span><b id="hudWbal">20.0<em>kJ</em></b></div>
-        <div class="wbal-track"><i id="hudWbalBar" style="width:100%"></i></div>
-      </div>
-    </div>
   </div>
 </section>
 
@@ -216,16 +219,37 @@
     <div class="ghost-row" id="ghostRow" title="与领骑员/个人最好同一位置的用时差"><span class="eyebrow"><span data-icon="ghost" data-size="12"></span><span id="ghostLbl">对比最好</span></span><span><b id="ghostGap">--</b></span></div>
   </div>
 </section>
+  <div class="adv-hud glass collapsed" id="advHud">
+    <div class="adv-hud-head">
+      <span class="eyebrow">实时负荷</span>
+      <button class="mode-chip" id="btnAdvHudToggle" title="折叠或展开实时高阶指标（NP/IF/TSS/kJ/W′bal）" aria-expanded="false">展开</button>
+    </div>
+    <div class="adv-hud-grid" id="advHudGrid">
+      <div class="adv-cell" title="标准化功率（需满 30 秒）"><span>NP</span><b id="hudNp">--</b></div>
+      <div class="adv-cell" title="强度系数 IF = NP / FTP"><span>IF</span><b id="hudIf">--</b></div>
+      <div class="adv-cell" title="实时训练负荷 TSS"><span>TSS</span><b id="hudTss">--</b></div>
+      <div class="adv-cell" title="累计机械做功"><span>做功</span><b id="hudKj">0</b></div>
+      <div class="adv-cell wide" id="hudWbalCell" title="无氧能量储备余量 W′bal">
+        <div class="wbal-row"><span>W′bal</span><b id="hudWbal">20.0<em>kJ</em></b></div>
+        <div class="wbal-track"><i id="hudWbalBar" style="width:100%"></i></div>
+      </div>
+    </div>
+  </div>
 </div>
 
 <!-- 底部：剖面与控制 -->
 <footer class="dock glass">
-  <div class="controls">
-    <button class="round primary" id="btnPause" title="开始骑行（连接骑行台后踩踏即自动出发）" aria-label="开始或暂停骑行"><span data-icon="play"></span></button>
+  <div class="controls" hidden>
+    <button class="round primary" id="btnPause" title="开始骑行（连接骑行台后踩踏即自动出发）" aria-label="开始或暂停骑行"><span data-icon="play"></span><span id="pauseText" hidden>继续骑行</span></button>
     <button class="round" id="btnLap" title="手动记圈（快捷键 L）" aria-label="手动记圈" disabled><span data-icon="flag"></span></button>
     <button class="round finish" id="btnFinish" title="结束并保存本次骑行" aria-label="结束并保存本次骑行" disabled><span data-icon="square"></span></button>
-    <button class="round" id="btnReset" title="重新开始（丢弃当前进度）" aria-label="重新开始" disabled><span data-icon="rotate-ccw"></span></button>
-    <button class="round" id="btnExport" title="导出 FIT（Strava / Garmin / VeloTrace）；完成后也可导出 TCX" aria-label="导出 FIT" disabled><span data-icon="download"></span></button>
+    <div class="menu-wrap">
+      <button class="round" id="btnRideMore" aria-label="更多" aria-expanded="false" aria-controls="rideMenu"><span data-icon="more"></span></button>
+      <div class="menu" id="rideMenu" inert>
+      <button class="menu-item" id="btnReset" title="重新开始（丢弃当前进度）" aria-label="重新开始" disabled><span data-icon="rotate-ccw"></span>重新开始</button>
+    <button class="menu-item" id="btnExport" title="导出 FIT（Strava / Garmin / VeloTrace）；完成后也可导出 TCX" aria-label="导出 FIT" disabled><span data-icon="download"></span>导出 FIT</button>
+      </div>
+    </div>
   </div>
   <div class="profile-wrap">
     <canvas id="profile"></canvas>
@@ -241,7 +265,7 @@
 </footer>
 
 <!-- 居中提示 / 完赛 -->
-<div class="overlay" id="overlay">
+<div class="overlay" id="overlay" inert>
   <div class="dialog" id="dialog" role="dialog" tabindex="-1"></div>
 </div>
 
@@ -253,17 +277,17 @@
 <dialog class="confirm-dialog shortcuts-dialog" id="shortcutsModal" aria-labelledby="shortcutsTitle"></dialog>
 
 <!-- 设备日志抽屉 -->
-<aside class="drawer glass" id="drawer" aria-label="设备日志">
+<aside inert class="drawer glass" id="drawer" aria-label="设备日志">
   <div class="drawer-head"><span><span data-icon="terminal"></span>设备日志</span><button class="icon-btn" id="btnLogClose" title="关闭" aria-label="关闭设备日志"><span data-icon="x"></span></button></div>
   <div class="log" id="log"></div>
 </aside>
 
 <!-- 训练面板：计划、课表库、运动员 -->
-<section class="panel" id="trainPanel" aria-label="训练">
+<section inert class="panel" id="trainPanel" aria-label="训练">
   <div class="panel-head">
     <span class="panel-title"><span data-icon="calendar"></span>训练</span>
     <div class="segmented" id="trainTabs" role="tablist" aria-label="训练分区">
-      <button data-tab="plan" role="tab" aria-selected="true" class="active">计划</button><button data-tab="library" role="tab" aria-selected="false">课表库</button><button data-tab="athlete" role="tab" aria-selected="false">运动员</button>
+      <button data-tab="plan" role="tab" aria-selected="true" class="active">今日与计划</button><button data-tab="library" role="tab" aria-selected="false">课表库</button><button data-tab="athlete" role="tab" aria-selected="false">运动员</button>
     </div>
     <button class="icon-btn" id="btnTrainClose" title="关闭（Esc）" aria-label="关闭训练面板"><span data-icon="x"></span></button>
   </div>
@@ -272,11 +296,11 @@
 </section>
 
 <!-- 骑行记录抽屉 -->
-<aside class="drawer glass" id="historyDrawer" aria-label="骑行记录">
+<aside inert class="drawer glass" id="historyDrawer" aria-label="骑行记录">
   <div class="drawer-head"><span><span data-icon="history"></span>骑行记录</span><button class="icon-btn" id="btnHistoryClose" title="关闭" aria-label="关闭骑行记录"><span data-icon="x"></span></button></div>
   <div class="history" id="historyList"></div>
 </aside>
 
-<script type="module" src="js/main.js?v=4"></script>
+<script type="module" src="js/main.js?v=5"></script>
 </body>
 </html>

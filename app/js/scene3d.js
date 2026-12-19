@@ -10,8 +10,8 @@ import { ezTreeVariants } from './scene3d-trees.js';
 import { defaultTileCache } from './tile-cache.js';
 import { t } from './i18n.js';
 import {
-  makeProjector, mercPx, tileRange, tileCount, pickZoom, decodeTerrarium, DemMosaic, visualRoadProfile,
-  chaikin, bisect, PolylineIndex, blendGround, ROAD_HALF_W, classifyVegetation, mulberry32, buildingHeight,
+  makeProjector, mercPx, tileRange, tileCount, terrainBatches, pickZoom, decodeTerrarium, DemMosaic, visualRoadProfile,
+  chaikin, extendRoadPath, bisect, PolylineIndex, blendGround, drapeSideRoad, ROAD_HALF_W, classifyVegetation, mulberry32, buildingHeight,
   overpassQuery, parseOsm, smoothstep, pointInRing, prepareWater, isNearlyRectangular, singleLapRoute,
 } from './scene3d-geo.js';
 import { groundTextures, roadTextures, leafCardTexture, barkTexture, facadeTexture, ruralFacadeTexture, roofTileTexture, curveSignTexture } from './scene3d-textures.js';
@@ -27,12 +27,15 @@ const CHUNK_STEP = 4; // 高精度地形网格间距（米）
 const OUTER_PAD = 7000; // 远景地形外扩（米）
 const INNER_PAD = 450; // 高清影像、OSM、树木外扩（米）
 const RIDE_OFFSET = 1.75; // 骑手靠右行驶，离中线（米）
+const ROAD_EDGE = ROAD_HALF_W + 0.22;
+const roadCrown = (offset) => 0.004 + 0.032 * (1 - (offset / ROAD_EDGE) ** 2);
 const TREE_BUCKET = 300; // 树木分桶（米），按桶做视锥剔除与远近细节切换
 const TREE_NEAR = 480; // 叶片卡片树的可见距离（米），更远用低模
 const EZ_R = 102; // 骑手周围这个半径内用 ez-tree 真实树种模型，外沿 14 m 与多簇卡片树平滑交接
 const EZ_FADE = 14; // 近景树与中景卡片树的交叉渐变带宽（米）
 const EZ_MOVE = 5; // 骑手移动超过这个距离（米）刷新一次近景树
 const SHADOW_HALF = 75; // 阴影覆盖半径（米），提高路面树影与车轮阴影锐度
+const DEFAULT_VIEW = { yaw: 0, pitch: 0.17, dist: 6.5 };
 const SUN = { elevation: 34, azimuth: 208 }; // 度；方位角从正北顺时针
 
 const expandUrl = (tpl, z, x, y) => tpl.replace('{z}', z).replace('{x}', x).replace('{y}', y);
@@ -57,10 +60,10 @@ function expandBbox([w, s, e, n], meters) {
   return [w - dLon, s - dLat, e + dLon, n + dLat];
 }
 
-async function pool(items, n, fn) {
+async function pool(items, n, fn, signal) {
   let i = 0;
   await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => {
-    while (i < items.length) { const k = i++; await fn(items[k], k); }
+    while (i < items.length && !signal?.aborted) { const k = i++; await fn(items[k], k); }
   }));
 }
 
@@ -78,12 +81,13 @@ async function mosaic(range, tpl, { fill = '#4b5a3c', signal, onTile } = {}) {
     if (signal?.aborted) return;
     try {
       const res = await defaultTileCache.fetchAndCacheTile(expandUrl(tpl, range.z, x, y), { signal });
+      if (signal?.aborted) return;
       const bmp = await createImageBitmap(new Blob([res.bytes], { type: res.contentType || 'image/png' }));
       ctx.drawImage(bmp, (x - range.x0) * 256, (y - range.y0) * 256);
       bmp.close();
     } catch { failed++; }
-    onTile?.();
-  });
+    if (!signal?.aborted) onTile?.();
+  }, signal);
   return { canvas, ctx, failed, total: jobs.length };
 }
 
@@ -215,7 +219,7 @@ export class Scene3D extends EventTarget {
     this.treeBuckets = [];
     this.buildToken = 0;
     this.ready = false;
-    this.view = { yaw: 0, pitch: 0.17, dist: 6.5 };
+    this.view = { ...DEFAULT_VIEW };
     this.camPos = null; this.camYaw = null;
     this.ghostDist = null;
     this.perf = { acc: 0, n: 0, level: 0 };
@@ -270,23 +274,53 @@ export class Scene3D extends EventTarget {
   bindInput() {
     const el = this.renderer.domElement;
     let drag = null;
-    el.addEventListener('pointerdown', (e) => { drag = { x: e.clientX, y: e.clientY }; el.setPointerCapture(e.pointerId); });
+    el.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !e.isPrimary) return;
+      this.resetFrom = null;
+      drag = { id: e.pointerId, x: e.clientX, y: e.clientY };
+      el.setPointerCapture(e.pointerId);
+    });
     el.addEventListener('pointermove', (e) => {
-      if (!drag) return;
+      if (drag?.id !== e.pointerId) return;
       this.view.yaw -= (e.clientX - drag.x) * 0.006;
       this.view.pitch = Math.max(-0.08, Math.min(1.35, this.view.pitch + (e.clientY - drag.y) * 0.004));
-      drag = { x: e.clientX, y: e.clientY };
+      drag.x = e.clientX;
+      drag.y = e.clientY;
     });
-    el.addEventListener('pointerup', () => { drag = null; });
+    el.addEventListener('lostpointercapture', (e) => { if (drag?.id === e.pointerId) drag = null; });
     el.addEventListener('wheel', (e) => {
       e.preventDefault();
+      this.resetFrom = null;
       this.view.dist = Math.max(2.5, Math.min(160, this.view.dist * Math.exp(e.deltaY * 0.0012)));
     }, { passive: false });
-    el.addEventListener('dblclick', () => { this.view = { yaw: 0, pitch: 0.17, dist: 6.5 }; });
+    el.addEventListener('dblclick', () => this.resetCamera());
+  }
+
+  resetCamera() {
+    if (globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      this.resetFrom = null;
+      this.view = { ...DEFAULT_VIEW };
+      this.snapCamera();
+      return;
+    }
+    const yaw = Math.atan2(Math.sin(this.view.yaw), Math.cos(this.view.yaw));
+    this.resetFrom = { ...this.view, yaw, start: performance.now() };
+  }
+
+  updateView() {
+    const from = this.resetFrom;
+    if (!from) return;
+    const t = smoothstep(0, 480, performance.now() - from.start);
+    this.view.yaw = from.yaw * (1 - t);
+    this.view.dist = from.dist + (DEFAULT_VIEW.dist - from.dist) * t;
+    this.view.pitch = from.pitch + (DEFAULT_VIEW.pitch - from.pitch) * t;
+    if (t === 1) this.resetFrom = null;
   }
 
   resize() {
-    const w = this.container.clientWidth || 1, h = this.container.clientHeight || 1;
+    // 隐藏实景时保留已有缓冲区，避免每次换视图都销毁并重建整套渲染目标。
+    const w = this.container.clientWidth || window.innerWidth, h = this.container.clientHeight || window.innerHeight;
+    if (!(w > 0 && h > 0)) return;
     this.renderer.setSize(w, h, false);
     this.post?.setSize(w, h);
     this.camera.aspect = w / h;
@@ -299,16 +333,30 @@ export class Scene3D extends EventTarget {
 
   progress(text) { this.dispatchEvent(new CustomEvent('progress', { detail: { text } })); }
 
+  cancelBuild() {
+    this.buildToken++;
+    this.abort?.abort();
+    this.abort = null;
+    if (!this.ready) this.clearWorld();
+  }
+
   clearWorld() {
-    if (!this.world) return;
-    this.scene.remove(this.world);
+    if (this.world) this.scene.remove(this.world);
     const seen = new Set();
-    this.world.traverse((o) => {
+    this.world?.traverse((o) => {
+      if (o.isInstancedMesh) o.dispose();
       if (o.geometry && !seen.has(o.geometry)) { seen.add(o.geometry); o.geometry.dispose(); }
       for (const m of [].concat(o.material || [])) if (!seen.has(m)) { seen.add(m); m.dispose(); }
     });
     for (const tx of this.worldTextures || []) tx.dispose();
+    this.worldTextures = [];
     this.world = null;
+    this.route = this.path = this.proj = this.index = null;
+    this.water = this.ground = this.satColor = this.sunVis = null;
+    this.inBuilding = this.onOtherRoad = this.roadHAt = null;
+    this.buildingCount = 0;
+    this.rider = this.ghost = null;
+    this.snapCamera();
     this.geomKey = null;
     this.ready = false;
     this.winds = [];
@@ -344,7 +392,8 @@ export class Scene3D extends EventTarget {
     // ---------- 下载 DEM、卫星影像（走本地瓦片缓存）与 OSM ----------
     const demR = tileRange(outer, pickZoom(outer, { maxZ: 14, maxTiles: 130 }));
     const satOR = tileRange(outer, pickZoom(outer, { maxZ: 15, maxTiles: 110 }));
-    let innerZ = pickZoom(inner, { maxZ: 17, maxTiles: 260 });
+    // 首屏用较小的影像拼图。z17 细节仅在首帧后加载沿途地块。
+    let innerZ = pickZoom(inner, { maxZ: 16, maxTiles: 100 });
     while (innerZ > 12) {
       const r = tileRange(inner, innerZ);
       if ((r.x1 - r.x0 + 1) * 256 <= 4096 && (r.y1 - r.y0 + 1) * 256 <= 4096) break;
@@ -362,7 +411,10 @@ export class Scene3D extends EventTarget {
       mosaic(satIR, SAT_URL, { signal: abort.signal, onTile: tick }),
     ]);
     if (stale()) return;
-    if (demM.failed > demM.total * 0.3) throw new Error(t`地形瓦片下载失败 ${demM.failed}/${demM.total}，请检查网络`);
+    if (demM.failed > demM.total * 0.3) {
+      this.cancelBuild();
+      throw new Error(t`地形瓦片下载失败 ${demM.failed}/${demM.total}，请检查网络`);
+    }
     const dem = new DemMosaic(demR, decodeTerrarium(demM.ctx.getImageData(0, 0, demM.canvas.width, demM.canvas.height).data));
     const satIPix = satI.ctx.getImageData(0, 0, satI.canvas.width, satI.canvas.height).data;
     this.progress(t`正在生成 3D 场景…`);
@@ -408,7 +460,8 @@ export class Scene3D extends EventTarget {
     const loc = baseRoute.lon.map((lon, i) => proj.toLocal(lon, baseRoute.lat[i]));
     const path = (this.path = chaikin(loc.map((p) => p[0]), loc.map((p) => p[1]), baseRoute.d.slice(), 3));
     this.loopClosed = route.isLoop && Math.hypot(path.x[0] - path.x.at(-1), path.z[0] - path.z.at(-1)) < 18;
-    const index = (this.index = new PolylineIndex(path.x, path.z, path.d));
+    const visualRoad = this.loopClosed ? path : extendRoadPath(path);
+    const index = (this.index = new PolylineIndex(visualRoad.x, visualRoad.z, visualRoad.d));
     const demLocal = (x, z) => { const [lon, lat] = proj.toLonLat(x, z); return dem.sample(lon, lat) - base; };
 
     // 高精度地形块：路线两侧约 250–500 m
@@ -453,7 +506,7 @@ export class Scene3D extends EventTarget {
       return 1 - smoothstep(-0.03, 0.04, m);
     });
 
-    const world = new THREE.Group();
+    const world = (this.world = new THREE.Group());
     const tMat = terrainMaterial({ satO: texO, satI: texI, gt: this.tex.ground });
     const geoFromGrid = (xs, zs, hs, nx, nz, { ao, verge, sun, skirt = 0 }) => {
       const N = nx * nz;
@@ -532,7 +585,7 @@ export class Scene3D extends EventTarget {
         if (covered) h -= 8;
         hs[j * nx + i] = h;
       }
-      if (j % 60 === 0) await yieldUI();
+      if (j % 60 === 0) { await yieldUI(); if (stale()) return; }
     }
     const outerMat = terrainMaterial({ satO: texO, satI: texI, gt: this.tex.ground });
     outerMat.polygonOffset = true; outerMat.polygonOffsetFactor = 2; outerMat.polygonOffsetUnits = 4;
@@ -584,6 +637,13 @@ export class Scene3D extends EventTarget {
     const onOtherRoad = (this.onOtherRoad = (x, z, margin) => { const n = roadIdx?.nearest(x, z, 9); return !!n && n.dist < n.d + margin; });
 
     const n1 = CHUNK / CHUNK_STEP + 1;
+    const gridHeights = new Map();
+    const heightAt = (x, z) => {
+      const cx = Math.floor(x / CHUNK), cz = Math.floor(z / CHUNK);
+      const grid = gridHeights.get(ck(cx, cz));
+      if (!grid) return ground(x, z);
+      return grid[((z - cz * CHUNK) / CHUNK_STEP) * n1 + (x - cx * CHUNK) / CHUNK_STEP];
+    };
     let ci = 0;
     for (const key of chunks) {
       const [cx, cz] = key.split(',').map(Number);
@@ -606,6 +666,7 @@ export class Scene3D extends EventTarget {
         const sd = sideIdx?.nearest(x, z, 8);
         if (sd) cvg[k] = Math.max(cvg[k], 0.55 * (1 - smoothstep(sd.d + 0.1, sd.d + 1.6, sd.dist)));
       }
+      gridHeights.set(key, chs);
       const m = new THREE.Mesh(geoFromGrid(cxs, czs, chs, n1, n1, { ao: cao, verge: cvg, sun: csun, skirt: 14 }), tMat);
       if (innerZ < 17) detailChunks.push({ cx, cz, mesh: m });
       m.receiveShadow = true;
@@ -618,7 +679,7 @@ export class Scene3D extends EventTarget {
     this.progress(t`正在铺设路面与护栏…`);
     await yieldUI();
     if (stale()) return;
-    world.add(this.buildRoad(path, roadHAt));
+    world.add(this.buildRoad(visualRoad, roadHAt));
     world.add(this.buildRoadside(path, roadHAt, demLocal));
 
     // ---------- 树：按高清卫星影像的绿地位置种植，颜色取自影像 ----------
@@ -629,7 +690,8 @@ export class Scene3D extends EventTarget {
     if (stale()) return;
 
     // ---------- 建筑、其它道路、水面 ----------
-    if (osmOk) world.add(this.buildOsm(osm, { proj, ground, demLocal, index, satColor, inChunks }));
+    if (osmOk) world.add(this.buildOsm(osm, { proj, ground, demLocal, index, satColor, inChunks, heightAt }));
+    gridHeights.clear();
 
     // ---------- 草、骑手 ----------
     this.grass = this.setupGrass(world);
@@ -637,12 +699,14 @@ export class Scene3D extends EventTarget {
     this.ghost = buildRider({ ghost: true });
     this.ghost.group.visible = false;
     world.add(this.rider.group, this.ghost.group);
-    this.world = world;
+    // 编译期间继续显示地图，用户切回时仍可取消。场景只有在准备好后才加入渲染。
+    await this.renderer.compileAsync(world, this.camera, this.scene);
+    if (stale()) return;
     this.geomKey = geomKey;
     this.scene.add(world);
     this.ready = true;
     this.frame(0, 0.016, { speed: 0, cadence: 0, moving: false });
-    this.snapCamera(); // 上面一帧只为编译着色器、预热；真正的第一帧镜头直接定位到骑手身后
+    this.snapCamera(); // 上面一帧预热阴影与后处理；真正的第一帧镜头直接定位到骑手身后
     this.lastReadyDetail = {
       ms: Math.round(performance.now() - t0), chunks: chunks.size, satZoom: innerZ, trees: this.treeCount,
       buildings: this.buildingCount || 0, osmSource: osmOk ? osm.source : null, osmError: osmOk ? null : String(osm?.error?.message || osm?.error || ''),
@@ -651,23 +715,23 @@ export class Scene3D extends EventTarget {
 
     // 后台下载不阻塞 setRoute，缺瓦片时保留完整底图，切换路线后不再写入旧场景。
     if (detailChunks.length) {
-      pool(detailChunks, 3, async ({ cx, cz, mesh }) => {
-        if (stale()) return;
-        const [w, n] = proj.toLonLat(cx * CHUNK, cz * CHUNK);
-        const [e, south] = proj.toLonLat((cx + 1) * CHUNK, (cz + 1) * CHUNK);
-        const range = tileRange([w, south, e, n], 17);
+      const batches = terrainBatches(detailChunks, proj, CHUNK);
+      pool(batches, 2, async ({ range, meshes }) => {
         const mos = await mosaic(range, SAT_URL, { signal: abort.signal });
         if (stale() || mos.failed) return;
-        const { position, uvI } = mesh.geometry.attributes;
-        for (let i = 0; i < position.count; i++) {
-          const [lon, lat] = proj.toLonLat(position.getX(i), position.getZ(i));
-          uvI.setXY(i, ...uvOf(range, lon, lat));
-        }
-        uvI.needsUpdate = true;
         const tx = mkSatTex(mos.canvas);
         this.worldTextures.push(tx);
-        mesh.material = terrainMaterial({ satO: texO, satI: tx, gt: this.tex.ground });
-      }).finally(() => {
+        const material = terrainMaterial({ satO: texO, satI: tx, gt: this.tex.ground });
+        for (const mesh of meshes) {
+          const { position, uvI } = mesh.geometry.attributes;
+          for (let i = 0; i < position.count; i++) {
+            const [lon, lat] = proj.toLonLat(position.getX(i), position.getZ(i));
+            uvI.setXY(i, ...uvOf(range, lon, lat));
+          }
+          uvI.needsUpdate = true;
+          mesh.material = material;
+        }
+      }, abort.signal).finally(() => {
         if (!stale() && detailChunks.every(({ mesh }) => mesh.material !== tMat)) tMat.dispose();
       }).catch((err) => console.warn('3D terrain detail', err));
     }
@@ -685,25 +749,25 @@ export class Scene3D extends EventTarget {
     const key = `velorealm.osm3d.${baseId}.${bbox.map((v) => v.toFixed(3)).join(',')}`;
     try { const hit = localStorage.getItem(key); if (hit) return { ...parseOsm(JSON.parse(hit)), source: t`OSM 本地缓存` }; } catch { /* 忽略缓存异常 */ }
     let lastErr = null;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      for (const url of OVERPASS_URLS) {
-        const ctl = new AbortController();
-        const timer = setTimeout(() => ctl.abort(), 40000);
-        const onAbort = () => ctl.abort();
-        signal.addEventListener('abort', onAbort, { once: true });
-        try {
-          const res = await fetch(url, { method: 'POST', body: new URLSearchParams({ data: overpassQuery(bbox) }), signal: ctl.signal });
-          if (!res.ok) throw new Error(`Overpass HTTP ${res.status}`);
-          const text = await res.text();
-          const j = JSON.parse(text);
-          try { if (text.length < 4e6) localStorage.setItem(key, text); } catch { /* 超出配额时不缓存 */ }
-          return { ...parseOsm(j), source: 'Overpass' };
-        } catch (e) {
-          lastErr = e;
-          if (signal.aborted) throw e;
-        } finally { clearTimeout(timer); signal.removeEventListener('abort', onAbort); }
-      }
-      await new Promise((r) => setTimeout(r, 4000));
+    // 建筑属于可选图层。限制总等待时间，避免外部服务不可达时长时间阻塞骑行。
+    const deadline = performance.now() + 12000;
+    for (const url of OVERPASS_URLS) {
+      if (signal.aborted || performance.now() >= deadline) break;
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), Math.min(6000, deadline - performance.now()));
+      const onAbort = () => ctl.abort();
+      signal.addEventListener('abort', onAbort, { once: true });
+      try {
+        const res = await fetch(url, { method: 'POST', body: new URLSearchParams({ data: overpassQuery(bbox) }), signal: ctl.signal });
+        if (!res.ok) throw new Error(`Overpass HTTP ${res.status}`);
+        const text = await res.text();
+        const j = JSON.parse(text);
+        try { if (text.length < 4e6) localStorage.setItem(key, text); } catch { /* 超出配额时不缓存 */ }
+        return { ...parseOsm(j), source: 'Overpass' };
+      } catch (e) {
+        lastErr = e;
+        if (signal.aborted) throw e;
+      } finally { clearTimeout(timer); signal.removeEventListener('abort', onAbort); }
     }
     throw lastErr || new Error('Overpass');
   }
@@ -711,8 +775,9 @@ export class Scene3D extends EventTarget {
   /** 路面：带 3.2 cm 路拱与外侧碎石羽化边的 5 列网格，沥青纹理 + 无缝法线 + 车辙微粗糙度 */
   buildRoad(path, roadHAt) {
     const n = path.x.length, cols = [-1, -0.5, 0, 0.5, 1], C = cols.length;
-    const halfW = ROAD_HALF_W + 0.22; // 含外侧 22 cm 羽化沥青路肩，行车道保持 7 m 宽
+    const halfW = ROAD_EDGE; // 含外侧 22 cm 羽化沥青路肩，行车道保持 7 m 宽
     const pos = new Float32Array(n * C * 3), uv = new Float32Array(n * C * 2);
+    const colors = this.loopClosed ? null : new Uint8Array(n * C * 4).fill(255);
     const prevRow = cols.map(() => [0, 0]);
     for (let i = 0; i < n; i++) {
       const a = Math.max(0, i - 3), b = Math.min(n - 1, i + 3);
@@ -720,6 +785,7 @@ export class Scene3D extends EventTarget {
       const L = Math.hypot(tx, tz) || 1; tx /= L; tz /= L;
       const rx = -tz, rz = tx;
       const y = roadHAt(path.d[i]);
+      const fade = smoothstep(0, 12, Math.min(path.d[i] - path.d[0], path.d[n - 1] - path.d[i]));
       cols.forEach((c, k) => {
         const o = c * halfW;
         let px = path.x[i] + rx * o, pz = path.z[i] + rz * o;
@@ -732,7 +798,8 @@ export class Scene3D extends EventTarget {
           }
         }
         prevRow[k] = [px, pz];
-        pos.set([px, y + 0.004 + 0.032 * (1 - c * c), pz], (i * C + k) * 3);
+        if (colors) colors[(i * C + k) * 4 + 3] = Math.round(fade * 255);
+        pos.set([px, y + roadCrown(c * halfW), pz], (i * C + k) * 3);
         uv.set([(c + 1) / 2, path.d[i] / 28], (i * C + k) * 2);
       });
     }
@@ -744,13 +811,14 @@ export class Scene3D extends EventTarget {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    if (colors) geo.setAttribute('color', new THREE.BufferAttribute(colors, 4, true));
     geo.setIndex(idx);
     geo.computeVertexNormals();
     const { map, normal, roughness, alpha } = this.tex.road;
     const mat = new THREE.MeshStandardMaterial({
       map, normalMap: normal, normalScale: new THREE.Vector2(0.55, 0.55),
       roughnessMap: roughness, roughness: 1.0, metalness: 0,
-      alphaMap: alpha, alphaTest: 0.05, alphaToCoverage: true,
+      alphaMap: alpha, alphaTest: 0.05, alphaToCoverage: true, vertexColors: !!colors,
       polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -8,
     });
     const mesh = new THREE.Mesh(geo, mat);
@@ -1085,7 +1153,7 @@ export class Scene3D extends EventTarget {
     this.ezCull.value.set(x, z, EZ_R);
   }
 
-  buildOsm(osm, { proj, ground, demLocal, index, satColor, inChunks }) {
+  buildOsm(osm, { proj, ground, demLocal, index, satColor, inChunks, heightAt }) {
     const g = new THREE.Group();
     const toXZ = (pt) => proj.toLocal(pt.lon, pt.lat);
     // 建筑：未标层数的小建筑按京郊农村平房处理（檐高约 3.3 m、灰瓦双坡顶、白灰墙），
@@ -1209,37 +1277,50 @@ export class Scene3D extends EventTarget {
       let cur = [];
       for (let i = 0; i < X.length; i++) {
         const nMain = index.nearest(X[i], Z[i], ROAD_HALF_W - 0.55);
-        if (nMain) { if (cur.length >= 2) runs.push(cur); cur = []; }
-        else cur.push([X[i], Z[i]]);
+        if (nMain) {
+          if (cur.length >= 2) {
+            cur.push([X[i], Z[i]]);
+            runs.push(cur);
+          }
+          cur = [];
+        } else {
+          // 路口多取一个截面，末端埋在主路下，避免侧路与白边线之间留缝。
+          if (!cur.length && i) cur.push([X[i - 1], Z[i - 1]]);
+          cur.push([X[i], Z[i]]);
+        }
       }
       if (cur.length >= 2) runs.push(cur);
       for (const seg of runs) {
-        const baseHalf = r.width / 2, start = rp.length / 3;
-        let along = 0;
+        const baseHalf = r.width / 2;
+        let along = 0, prev = null, prevNear = false, lastRow = -1;
         for (let i = 0; i < seg.length; i++) {
           const a = Math.max(0, i - 1), b = Math.min(seg.length - 1, i + 1);
           let tx = seg[b][0] - seg[a][0], tz = seg[b][1] - seg[a][1];
           const L = Math.hypot(tx, tz) || 1; tx /= L; tz /= L;
           if (i) along += Math.hypot(seg[i][0] - seg[i - 1][0], seg[i][1] - seg[i - 1][1]);
-          const nCenter = index.nearest(seg[i][0], seg[i][1], ROAD_HALF_W + 10);
-          const flare = nCenter ? 1 + 0.55 * (1 - smoothstep(ROAD_HALF_W - 0.3, ROAD_HALF_W + 9, nCenter.dist)) : 1;
-          const half = baseHalf * flare;
-          for (const s of [-1, 1]) {
-            const x = seg[i][0] - tz * s * half, z = seg[i][1] + tx * s * half;
-            const nPt = index.nearest(x, z, ROAD_HALF_W + 3);
-            let y;
-            if (nPt && nPt.dist < ROAD_HALF_W + 2.2) {
-              const joinW = 1 - smoothstep(ROAD_HALF_W - 0.2, ROAD_HALF_W + 2.2, nPt.dist);
-              const gY = inChunks(x, z) ? ground(x, z) + 0.028 : demLocal(x, z) + 0.4;
-              y = gY + (this.roadHAt(nPt.d) + 0.002 - gY) * joinW;
-            } else {
-              y = inChunks(x, z) ? ground(x, z) + 0.028 : demLocal(x, z) + 0.4;
+          const [cx, cz] = seg[i];
+          const main = index.nearest(cx, cz, 32);
+          // 只有真正横向汇入的路口才加宽，平行的对向车道保留碎石分隔带。
+          const cross = main ? Math.abs((cx - main.x) * tx + (cz - main.z) * tz) / Math.max(0.01, main.dist) : 0;
+          const flare = main ? smoothstep(0.2, 0.8, cross) * (1 - smoothstep(ROAD_HALF_W, ROAD_HALF_W + 9, main.dist)) : 0;
+          const half = baseHalf * (1 + 0.55 * flare);
+          const row = [[cx + tz * half, cz - tx * half, 0.14, along / 28], [cx - tz * half, cz + tx * half, 0.44, along / 28]];
+          if (prev && (main || prevNear)) {
+            drapeSideRoad([prev[0], prev[1], row[1], row[0]], CHUNK_STEP, heightAt, rp, ruv, ri);
+            lastRow = -1;
+          } else if (prev) {
+            // 远处保持每个截面两个顶点的低模。
+            const a = lastRow < 0 ? rp.length / 3 : lastRow;
+            for (const [x, z, u, v] of lastRow < 0 ? [...prev, ...row] : row) {
+              rp.push(x, inChunks(x, z) ? ground(x, z) + 0.028 : demLocal(x, z) + 0.4, z);
+              ruv.push(u, v);
             }
-            rp.push(x, y, z);
-            ruv.push(s < 0 ? 0.14 : 0.44, along / 28);
+            ri.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+            lastRow = a + 2;
           }
+          prev = row;
+          prevNear = !!main;
         }
-        for (let i = 0; i < seg.length - 1; i++) { const a = start + i * 2; ri.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
       }
     }
     if (rp.length) {
@@ -1333,9 +1414,11 @@ export class Scene3D extends EventTarget {
     let fx = b[0] - a[0], fz = b[1] - a[1];
     const L = Math.hypot(fx, fz) || 1; fx /= L; fz /= L;
     const x = c[0] - fz * RIDE_OFFSET, z = c[1] + fx * RIDE_OFFSET;
-    const y = this.roadHAt(wrapD(d)) + 0.022;
-    const yNext = this.roadHAt(wrapD(d + 3 * dir)) + 0.022;
-    return { x, y, z, fx, fz, slope: Math.atan2(yNext - y, 3) };
+    // 按前后轮真实接地点的高度确定姿态，起点、坡折和折返处都贴着路拱。
+    const rear = this.roadHAt(wrapD(d - 0.42 * dir));
+    const front = this.roadHAt(wrapD(d + 0.58 * dir));
+    const y = rear + (front - rear) * 0.42 + roadCrown(RIDE_OFFSET);
+    return { x, y, z, fx, fz, slope: Math.atan2(front - rear, 1) };
   }
 
   setGhost(dist) { this.ghostDist = dist; }
@@ -1347,7 +1430,12 @@ export class Scene3D extends EventTarget {
   }
 
   /** 下一帧镜头直接就位（不平滑过渡），用于刚生成完或从地图切回 */
-  snapCamera() { this.camPos = null; this.camYaw = null; this.lastHeading = null; }
+  snapCamera() {
+    this.camPos = null;
+    this.camYaw = null;
+    this.lastHeading = null;
+    this.lastFrameAt = null;
+  }
 
   /** 画面太慢时逐级降低：环境光遮蔽半分辨率 → 关遮蔽、降多重采样与分辨率 → 降阴影精度 */
   adaptQuality(dt) {
@@ -1356,11 +1444,14 @@ export class Scene3D extends EventTarget {
     if (P.acc < 3) return;
     const avg = P.acc / P.n;
     P.acc = 0; P.n = 0;
-    if (avg > 1 / 24 && P.level < 3) {
+    // 以持续帧耗时判定，优先保留道路清晰度，最末档才降低渲染分辨率。
+    const threshold = [48, 40, 34, 29][P.level];
+    if (threshold && avg > 1 / threshold) {
       P.level++;
       if (P.level <= 2) this.post.setLevel(P.level);
       if (P.level === 2) { this.renderer.setPixelRatio(1); this.resize(); }
       if (P.level === 3) { this.sun.shadow.mapSize.set(2048, 2048); this.sun.shadow.map?.dispose(); this.sun.shadow.map = null; }
+      if (P.level === 4) { this.renderer.setPixelRatio(0.82); this.resize(); }
       this.dispatchEvent(new CustomEvent('quality', { detail: { level: P.level, fps: Math.round(1 / avg) } }));
     }
   }
@@ -1414,6 +1505,7 @@ export class Scene3D extends EventTarget {
     if (this.camYaw == null) this.camYaw = heading;
     const dy = ((heading - this.camYaw + Math.PI * 3) % (Math.PI * 2)) - Math.PI;
     this.camYaw += dy * (1 - Math.exp(-dt / 0.75));
+    this.updateView();
     const yaw = this.camYaw + this.view.yaw, pitch = this.view.pitch, D = this.view.dist;
     const cam = new THREE.Vector3(
       pose.x - Math.sin(yaw) * Math.cos(pitch) * D,
@@ -1421,10 +1513,14 @@ export class Scene3D extends EventTarget {
       pose.z - Math.cos(yaw) * Math.cos(pitch) * D,
     );
     let floor = this.ground(cam.x, cam.z) + 0.85;
-    // 中途山坡防遮挡：检查骑手到镜头连线中段的地面高度，避免路堑边坡挡住骑手
-    const midX = (pose.x + cam.x) * 0.5, midZ = (pose.z + cam.z) * 0.5;
-    const midNeed = 2 * (this.ground(midX, midZ) + 0.65) - (pose.y + 1.05);
-    if (midNeed > floor) floor = midNeed;
+    // 拉远时沿视线检查路堑两岸，按比例抬升镜头，避免山坡挡住骑手。
+    const targetY = pose.y + 1.05;
+    const steps = Math.min(10, Math.max(2, Math.ceil(D / 8)));
+    for (let i = 1; i < steps; i++) {
+      const f = i / steps;
+      const h = this.ground(pose.x + (cam.x - pose.x) * f, pose.z + (cam.z - pose.z) * f);
+      floor = Math.max(floor, targetY + (h + 0.65 - targetY) / f);
+    }
     if (cam.y < floor) cam.y = floor;
     if (!this.camPos) this.camPos = cam.clone();
     else this.camPos.lerp(cam, 1 - Math.exp(-dt / 0.1));
@@ -1457,7 +1553,11 @@ export class Scene3D extends EventTarget {
     this.updateEzTrees(pose.x, pose.z);
     this.grass.update(pose, this.time);
     this.post.render(dt);
-    if (dt > 0) this.adaptQuality(dt);
+    // 主循环的物理步长封顶 100 ms，直接用它会严重低估低帧率设备的耗时。
+    const now = performance.now();
+    const elapsed = (now - this.lastFrameAt) / 1000;
+    if (this.lastFrameAt != null && elapsed > 0 && elapsed < 2 && !document.hidden) this.adaptQuality(elapsed);
+    this.lastFrameAt = now;
   }
 
   dispose() {
