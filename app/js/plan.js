@@ -42,7 +42,7 @@ export function rideLoad(rec, fallbackFtp) {
  * - 历史旧记录若标记 partial，则实际时长至少达到计划时长的 80% 才算完成。
  */
 export function isPlanRideCompleted(rec, plannedSec = null) {
-  if (!rec) return false;
+  if (!rec || rec.simulated) return false;
   if (rec.workoutCompleted === true) return true;
   if (rec.workoutCompleted === false) return false;
   if (rec.partial) {
@@ -59,6 +59,7 @@ export function isPlanRideCompleted(rec, plannedSec = null) {
  * @returns {{days: {date: string, items: object[], extra: object[]}[], totals: {plannedSec, plannedTss, doneSec, doneTss, plannedN, doneN}}}
  */
 export function planWeek({ monday, plans, rides, library, ftpHistory, ftp }) {
+  rides = (rides || []).filter((r) => !r.simulated);
   const dates = weekDays(monday);
   const totals = { plannedSec: 0, plannedTss: 0, doneSec: 0, doneTss: 0, plannedN: 0, doneN: 0 };
   const ridesById = new Map((rides || []).map((r) => [r.id, r]));
@@ -111,23 +112,21 @@ export function planWeek({ monday, plans, rides, library, ftpHistory, ftp }) {
 
 /** 某天待完成的第一个计划（用于出发前默认选中）；跳过或已关联骑行的计划不视为待完成 */
 export function pendingPlanFor(date, plans, rides, library) {
-  const ridesById = new Map((rides || []).map((r) => [r.id, r]));
-  const done = new Set(
-    (rides || [])
-      .filter((r) => {
-        if (rideDate(r) !== date || !r.workout?.id) return false;
-        const w = findWorkout(r.workout.id, library);
-        const plannedSec = w ? w.steps.reduce((a, s) => a + s.dur, 0) : null;
-        return isPlanRideCompleted(r, plannedSec);
-      })
-      .map((r) => r.workout.id),
-  );
-  return (plans || [])
-    .filter((p) => p.date === date && !p.skipped)
-    .find((p) => {
-      if (p.linkedRideId && ridesById.has(p.linkedRideId)) return false;
-      return findWorkout(p.workoutId, library) && !done.has(p.workoutId);
-    }) || null;
+  const linked = new Set((plans || []).filter((p) => !p.skipped && p.linkedRideId).map((p) => p.linkedRideId));
+  const records = (rides || []).filter((r) => !r.simulated);
+  const available = records.filter((r) => rideDate(r) === date && r.workout?.id && !linked.has(r.id));
+  const today = (plans || []).filter((p) => p.date === date && !p.skipped)
+    .sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.id.localeCompare(b.id));
+  for (const p of today) {
+    if (p.linkedRideId && records.some((r) => r.id === p.linkedRideId)) continue;
+    const workout = findWorkout(p.workoutId, library);
+    if (!workout) continue;
+    const plannedSec = workout.steps.reduce((sum, step) => sum + step.dur, 0);
+    const i = available.findIndex((r) => r.workout.id === p.workoutId && isPlanRideCompleted(r, plannedSec));
+    if (i < 0) return p;
+    available.splice(i, 1);
+  }
+  return null;
 }
 
 export const newPlanId = (now = Date.now()) => `p-${now.toString(36)}-${Math.floor(Math.random() * 1e4).toString(36)}`;

@@ -32,6 +32,7 @@ function athleteMd(a) {
 
 /** 单次骑行（历史记录格式）的 Markdown */
 export function rideMd(rec, athlete) {
+  if (rec.simulated) return '';
   const ftp = rec.ftp || athlete.ftp;
   const st = rideStats(rec.samples, ftp);
   const an = analyzeRide(rec.samples, { ...athlete, ...(rec.athlete || {}), ftp });
@@ -56,7 +57,7 @@ export function rideMd(rec, athlete) {
   }
   if (an.wbal) lines.push(t`- W′bal 最低 ${(an.wbal.min / 1000).toFixed(1)} kJ（W′ ${(an.wbal.wPrimeJ / 1000).toFixed(1)} kJ，CP 以 FTP 近似）`);
   if (rec.workout) {
-    lines.push(t`- 课表：${rec.workout.name}（强度 ${Math.round((rec.workout.scale || 1) * 100)}%）`, '', t`| 步骤 | 计划 | 目标 W | 实际均功 W | 完成率 | 心率 | 踏频 |`, '| --- | --- | --- | --- | --- | --- | --- |');
+    lines.push(rec.workout.scale === null ? t`- 课表：${rec.workout.name}（按实际目标）` : t`- 课表：${rec.workout.name}（强度 ${Math.round((rec.workout.scale || 1) * 100)}%）`, '', t`| 步骤 | 计划 | 目标 W | 实际均功 W | 完成率 | 心率 | 踏频 |`, '| --- | --- | --- | --- | --- | --- | --- |');
     for (const c of compliance(rec.samples, rec.workout.steps)) {
       const tgt = c.target ? (c.target[0] === c.target[1] ? c.target[0] : `${c.target[0]}–${c.target[1]}`) : t`自由骑`;
       lines.push(`| ${c.index + 1} ${c.label} | ${t`${fmtClock(c.plannedSec)}（实骑 ${fmtClock(c.sec)}）`} | ${tgt} | ${r0(c.power)} | ${c.ratio ? `${Math.round(c.ratio * 100)}%` : '--'} | ${r0(c.hr)} | ${r0(c.cadence)} |`);
@@ -70,13 +71,14 @@ export function rideMd(rec, athlete) {
  * @param {{athlete: object, ride?: object, recent?: object[], upcoming?: {date: string, name: string, sec: number, tss: number|null}[], now?: Date}} p
  */
 export function buildAiContext({ athlete, ride = null, recent = [], upcoming = [], now = new Date() }) {
+  recent = recent.filter((r) => !r.simulated);
   const out = [
     t`# VeloRealm 训练数据（供 AI 分析）`,
     t`> 生成于 ${now.toLocaleString(localeTag())}。数据来自 VeloRealm 本机记录，只含室内虚拟骑行；户外骑行和完整的体能曲线（CTL/ATL/TSB）在 VeloTrace。指标口径：NP 为 30 s 滑动均值的四次方均值开四次方，TSS/IF 按 Coggan 定义，按每次骑行当时的 FTP 计算。`,
     '',
     athleteMd(athlete),
   ];
-  if (ride) out.push('', rideMd(ride, athlete));
+  if (ride && !ride.simulated) out.push('', rideMd(ride, athlete));
   if (recent.length) {
     out.push('', t`## 最近 ${recent.length} 次骑行`, '', t`| 日期 | 路线 | 用时 | NP | IF | TSS | 课表 |`, '| --- | --- | --- | --- | --- | --- | --- |');
     for (const r of recent) {

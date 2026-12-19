@@ -3,20 +3,38 @@ import { gradeColor } from './map3d.js';
 import { distUnit, distUnitMeters, eleVal, fmtDistU, fmtEleU } from './units.js';
 
 export class Profile {
-  constructor(canvas, tip) {
+  constructor(canvas, tip, onPreview) {
     this.cv = canvas;
+    this.onPreview = onPreview;
+    this.baseLayer = canvas.ownerDocument.createElement('canvas');
     this.tip = tip;
     this.route = null;
     this.dist = 0;
     this.hoverX = null;
     this.dirty = true;
     canvas.addEventListener('pointermove', (e) => { this.hoverX = e.offsetX; this.dirty = true; });
-    canvas.addEventListener('pointerleave', () => { this.hoverX = null; this.dirty = true; this.tip.classList.remove('show'); });
+    const leave = () => {
+      this.hoverX = null;
+      this.dirty = true;
+      this.hidePreview();
+    };
+    canvas.addEventListener('pointerleave', leave);
+    canvas.addEventListener('pointercancel', leave);
     new ResizeObserver(() => { this.dirty = true; }).observe(canvas);
+  }
+
+  hidePreview() {
+    if (this.previewD == null) return;
+    this.previewD = null;
+    this.tip.classList.remove('show');
+    this.onPreview?.(null);
   }
 
   setRoute(route) {
     this.route = route;
+    this.hoverX = null;
+    this.hidePreview();
+    this.baseLayer.width = 0;
     let lo = Infinity, hi = -Infinity;
     for (const e of route.ele) { lo = Math.min(lo, e); hi = Math.max(hi, e); }
     const span = hi - lo || 1;
@@ -51,6 +69,59 @@ export class Profile {
     const Y = (e) => H - pad.b - ((e - this.lo) / (this.hi - this.lo)) * (H - pad.t - pad.b);
     const base = H - pad.b;
 
+    // 路线、单位和画布尺寸不变时复用剖面，仅更新进度、标记和悬停读数。
+    if (this.baseLayer.width !== this.cv.width || this.baseLayer.height !== this.cv.height || this.baseUnit !== distUnit()) {
+      this.baseLayer.width = this.cv.width;
+      this.baseLayer.height = this.cv.height;
+      this.baseUnit = distUnit();
+      this.hidePreview();
+      const ctx = this.baseLayer.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      this.drawBase(ctx, W, H, X, Y, pad, base);
+    }
+    c.drawImage(this.baseLayer, 0, 0, W, H);
+    const p = r.atTrack(this.dist);
+    const px = X(p.routeDist), py = Y(p.ele);
+    c.fillStyle = 'rgba(8,15,26,.56)';
+    c.fillRect(pad.l, pad.t, X(Math.min(this.dist, r.length)) - pad.l, base - pad.t);
+    const segment = r.segments.find((seg) => seg.timed && seg.start_m <= p.routeDist && seg.end_m > p.routeDist);
+    if (segment) {
+      c.fillStyle = 'rgba(91,155,255,.16)';
+      c.fillRect(X(segment.start_m), pad.t, X(segment.end_m) - X(segment.start_m), base - pad.t);
+    }
+
+    // 幽灵骑手（个人最好）
+    if (this.ghost != null) {
+      const gx = X(this.ghost), gy = Y(r.at(this.ghost).ele);
+      c.fillStyle = 'rgba(241,239,232,.55)'; c.strokeStyle = 'rgba(17,19,17,.7)'; c.lineWidth = 1.5;
+      c.beginPath(); c.arc(gx, gy, 4, 0, Math.PI * 2); c.fill(); c.stroke();
+    }
+
+    // 骑手（超路线长度续骑时映射到折返/绕圈位置，避免跑出画布）
+    c.strokeStyle = 'rgba(129,183,255,.95)'; c.lineWidth = 2;
+    c.beginPath(); c.moveTo(px, py); c.lineTo(px, base); c.stroke();
+    c.fillStyle = 'rgba(91,155,255,.26)'; c.beginPath(); c.arc(px, py, 9, 0, Math.PI * 2); c.fill();
+    c.fillStyle = '#5b9bff'; c.strokeStyle = '#fff'; c.lineWidth = 2;
+    c.beginPath(); c.arc(px, py, 4.5, 0, Math.PI * 2); c.fill(); c.stroke();
+
+    // 悬停读数
+    if (this.hoverX != null && this.hoverX >= pad.l) {
+      const d = Math.max(0, Math.min(r.length, ((this.hoverX - pad.l) / (W - pad.l - pad.r)) * r.length));
+      const h = r.at(d);
+      c.strokeStyle = 'rgba(255,255,255,.55)'; c.lineWidth = 1;
+      c.beginPath(); c.moveTo(Math.round(X(d)) + 0.5, pad.t); c.lineTo(Math.round(X(d)) + 0.5, base); c.stroke();
+      if (this.previewD === d) return;
+      this.previewD = d;
+      this.onPreview?.(d);
+      this.tip.innerHTML = `<b>${fmtDistU(d, 2)}</b><span>${fmtEleU(h.ele)}</span><span style="color:${gradeColor(h.grade)}">${h.grade.toFixed(1)}%</span>`;
+      const tx = Math.max(0, Math.min(X(d) - this.tip.offsetWidth / 2, W - this.tip.offsetWidth));
+      this.tip.style.transform = `translate(${tx}px, 0)`;
+      this.tip.classList.add('show');
+    } else this.hidePreview();
+  }
+
+  drawBase(c, W, H, X, Y, pad, base) {
+    const r = this.route;
     // 网格与刻度
     c.font = '500 10px "Inter Variable", "PingFang SC", sans-serif';
     c.fillStyle = 'rgba(208,206,198,.55)';
@@ -58,7 +129,8 @@ export class Profile {
     c.lineWidth = 1;
     // 刻度按当前显示单位（m / ft）取整；k 为每米对应的显示单位数
     const k = eleVal(1);
-    const eStep = niceStep(((this.hi - this.lo) * k) / 3);
+    const ticks = Math.max(1, Math.floor((base - pad.t) / 13));
+    const eStep = niceStep(((this.hi - this.lo) * k) / ticks);
     for (let e = Math.ceil((this.lo * k) / eStep) * eStep; e <= this.hi * k; e += eStep) {
       const y = Y(e / k);
       c.beginPath(); c.moveTo(pad.l, Math.round(y) + 0.5); c.lineTo(W - pad.r, Math.round(y) + 0.5); c.stroke();
@@ -76,7 +148,7 @@ export class Profile {
     fade.addColorStop(1, 'rgba(0,0,0,.55)');
     for (let i = 0; i < r.d.length - 1; i++) {
       c.fillStyle = gradeColor(r.grade[i]);
-      c.globalAlpha = r.d[i + 1] <= this.dist ? 0.28 : 0.9;
+      c.globalAlpha = 0.9;
       c.beginPath();
       c.moveTo(X(r.d[i]), base); c.lineTo(X(r.d[i]), Y(r.ele[i]));
       c.lineTo(X(r.d[i + 1]) + 0.6, Y(r.ele[i + 1])); c.lineTo(X(r.d[i + 1]) + 0.6, base);
@@ -93,39 +165,11 @@ export class Profile {
     // 计时段
     for (const s of r.segments) {
       if (!s.timed) continue;
-      c.fillStyle = 'rgba(91,155,255,.12)';
+      c.fillStyle = 'rgba(91,155,255,.05)';
       c.fillRect(X(s.start_m), pad.t, X(s.end_m) - X(s.start_m), base - pad.t);
       c.strokeStyle = 'rgba(91,155,255,.72)'; c.setLineDash([3, 3]);
       [s.start_m, s.end_m].forEach((m) => { c.beginPath(); c.moveTo(Math.round(X(m)) + 0.5, pad.t); c.lineTo(Math.round(X(m)) + 0.5, base); c.stroke(); });
       c.setLineDash([]);
-    }
-
-    // 幽灵骑手（个人最好）
-    if (this.ghost != null) {
-      const gx = X(this.ghost), gy = Y(r.at(this.ghost).ele);
-      c.fillStyle = 'rgba(241,239,232,.55)'; c.strokeStyle = 'rgba(17,19,17,.7)'; c.lineWidth = 1.5;
-      c.beginPath(); c.arc(gx, gy, 4, 0, Math.PI * 2); c.fill(); c.stroke();
-    }
-
-    // 骑手（超路线长度续骑时映射到折返/绕圈位置，避免跑出画布）
-    const p = r.atTrack(this.dist);
-    const px = X(p.routeDist), py = Y(p.ele);
-    c.strokeStyle = 'rgba(91,155,255,.55)'; c.lineWidth = 1;
-    c.beginPath(); c.moveTo(px, py); c.lineTo(px, base); c.stroke();
-    c.fillStyle = 'rgba(91,155,255,.26)'; c.beginPath(); c.arc(px, py, 9, 0, Math.PI * 2); c.fill();
-    c.fillStyle = '#5b9bff'; c.strokeStyle = '#fff'; c.lineWidth = 2;
-    c.beginPath(); c.arc(px, py, 4.5, 0, Math.PI * 2); c.fill(); c.stroke();
-
-    // 悬停读数
-    if (this.hoverX != null && this.hoverX >= pad.l) {
-      const d = Math.max(0, Math.min(r.length, ((this.hoverX - pad.l) / (W - pad.l - pad.r)) * r.length));
-      const h = r.at(d);
-      c.strokeStyle = 'rgba(255,255,255,.55)'; c.lineWidth = 1;
-      c.beginPath(); c.moveTo(Math.round(X(d)) + 0.5, pad.t); c.lineTo(Math.round(X(d)) + 0.5, base); c.stroke();
-      this.tip.innerHTML = `<b>${fmtDistU(d, 2)}</b><span>${fmtEleU(h.ele)}</span><span style="color:${gradeColor(h.grade)}">${h.grade.toFixed(1)}%</span>`;
-      const tx = Math.min(Math.max(X(d) - 60, 4), W - 124);
-      this.tip.style.transform = `translate(${tx}px, 0)`;
-      this.tip.classList.add('show');
     }
   }
 }
@@ -133,5 +177,5 @@ export class Profile {
 function niceStep(raw) {
   const p = 10 ** Math.floor(Math.log10(raw));
   const n = raw / p;
-  return (n < 1.5 ? 1 : n < 3.5 ? 2 : n < 7.5 ? 5 : 10) * p;
+  return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p;
 }

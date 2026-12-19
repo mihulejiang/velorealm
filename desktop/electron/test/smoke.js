@@ -50,17 +50,33 @@ const PAGE_SCRIPT = `(async () => {
     await wait(200);
   };
   // Spindown calibration is refused while a ride is running, so check it before starting
-  await open('spindown', () => { $('btnSettings').click(); $('btnSpindown').click(); }, () => $('spindownModal').open, () => $('spindownModal').close());
+  await open('spindown', () => { $('btnDevices').click(); $('btnSpindown').click(); }, () => $('spindownModal').open, () => $('spindownModal').close());
 
   // Ride with the keyboard-simulated trainer
-  $('btnSim').click();
+  report.ready = !$('readyBanner').hidden && !document.querySelector('.overlay.show') && document.querySelector('.controls').hidden;
+  $('readySim').click();
   await wait(500);
+  report.idleSim = !window.__velorealm.state.ride.started && window.__velorealm.state.trainer?.kind === 'sim';
   for (let i = 0; i < 20; i++) window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }));
   await wait(6000);
   const ride = window.__velorealm.state.ride;
   report.dist = ride?.dist ?? 0;
   report.samples = ride?.samples?.length ?? 0;
   sweep('riding');
+  const positions = [];
+  for (const mode of ['sim', 'erg', 'res', 'sim']) {
+    document.querySelector('#ctrlMode [data-cm=' + mode + ']').click();
+    await wait(250);
+    const r = $('ctrlMode').getBoundingClientRect();
+    positions.push([r.left, r.top, r.width].join(','));
+  }
+  report.stable = new Set(positions).size === 1;
+  $('btnPause').click();
+  $('btnFinish').click();
+  await wait(220);
+  document.querySelector('[data-act=close]')?.click();
+  report.pause = window.__velorealm.state.paused && !$('devicesMenu').classList.contains('open') && !$('btnDevices').closest('[inert]');
+  $('btnPause').click();
 
   // Panels and dialogs
   await open('settings', () => $('btnSettings').click(), () => $('settingsMenu').classList.contains('open') || $('btnSettings').getAttribute('aria-expanded') === 'true', () => $('btnSettings').click());
@@ -81,6 +97,13 @@ const PAGE_SCRIPT = `(async () => {
   await wait(2500);
   report.finishActions = [...document.querySelectorAll('#dialog .actions [data-act]')].map((b) => b.dataset.act);
   sweep('finish');
+  report.isolated = window.__velorealm.state.finishRec?.simulated && !document.querySelector('[data-act=icu-upload], [data-act=ai-ride]');
+  document.querySelector('[data-section=power]')?.click();
+  await wait(200);
+  report.curve = $('curveChart')?.clientWidth > 0;
+  document.querySelector('[data-act=done]')?.click();
+  await wait(600);
+  report.returned = !window.__velorealm.state.ride.started && !$('readyBanner').hidden;
   report.missing = i18n.missingKeys();
   return report;
 })()`
@@ -96,7 +119,10 @@ async function runLang(win, lang) {
   if (report.lang !== lang) fail(`[${lang}] page language is ${report.lang}`)
   if (!(report.dist > 5 && report.samples > 0)) fail(`[${lang}] simulated ride did not move (dist ${report.dist}, samples ${report.samples})`)
   for (const [name, ok] of Object.entries(report.panels)) if (!ok) fail(`[${lang}] ${name} did not open`)
-  for (const act of ['export', 'export-tcx', 'icu-upload', 'ai-ride', 'again']) {
+  for (const key of ['ready', 'idleSim', 'stable', 'pause', 'isolated', 'curve', 'returned']) {
+    if (!report[key]) fail(`[${lang}] ride flow failed at ${key}`)
+  }
+  for (const act of ['export', 'export-tcx', 'again']) {
     if (!report.finishActions.includes(act)) fail(`[${lang}] finish page is missing the "${act}" action`)
   }
   for (const s of [...new Set(report.leftovers)]) fail(`[${lang}] untranslated: ${s}`)
@@ -127,7 +153,9 @@ app.on('browser-window-created', (_event, win) => {
 
 function finish() {
   for (const e of new Set(pageErrors)) fail(`page error: ${e}`)
-  fs.rmSync(dataDir, { recursive: true, force: true })
+  // Chromium may still be flushing its cache during teardown.
+  try { fs.rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }) }
+  catch (error) { fail(`temporary profile cleanup failed: ${error.message}`) }
   console.log(failures.length ? `\n${failures.length} failure(s)` : '\nsmoke passed')
   app.exit(failures.length ? 1 : 0)
 }

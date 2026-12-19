@@ -19,6 +19,81 @@ class Device extends EventTarget {
   status(state, text) { this.state = state; this.emit('status', { state, text }); }
 }
 
+/** 每种读数单独计时。速度包、踏频包不能延长功率或心率的有效期。 */
+export class RideInputs {
+  sources = new Map();
+  waitForStop = false;
+
+  update(kind, packet, now) {
+    let source = this.sources.get(kind);
+    if (!source) this.sources.set(kind, source = {});
+    for (const field of ['power', 'cadence', 'heartRate']) {
+      const value = packet[field];
+      if (!Number.isFinite(value)) continue;
+      if (field === 'heartRate' && value <= 0) delete source[field];
+      else source[field] = { kind, value: Math.max(0, value), at: now };
+    }
+  }
+
+  disconnect(kind) {
+    this.sources.delete(kind);
+    if ((kind === 'pm' || kind === 'ftms') && !this.sources.has('pm') && !this.sources.has('ftms')) this.waitForStop = false;
+  }
+
+  reset(afterRide, now) {
+    const { power } = this.read(now);
+    // 完赛后仍在踩踏时，先等到一次停踩。切路线或重开不能将旧功率计入新骑行。
+    if (afterRide && power?.kind !== 'sim' && power?.value > 0) this.waitForStop = true;
+    this.sources.clear();
+  }
+
+  read(now) {
+    const fresh = (kind, field, maxAge) => {
+      const sample = this.sources.get(kind)?.[field];
+      return sample && now - sample.at <= maxAge ? sample : null;
+    };
+    // 明确开启模拟时由键盘控制，避免实体功率计让 0 W 的模拟试骑自动出发。
+    const sim = this.sources.has('sim');
+    const power = sim ? fresh('sim', 'power', 3000)
+      : fresh('pm', 'power', 3000) ?? fresh('ftms', 'power', 3000);
+    const cadence = sim ? fresh('sim', 'cadence', 3500)
+      : fresh('csc', 'cadence', 3500) ?? fresh('pm', 'cadence', 3500) ?? fresh('ftms', 'cadence', 3500);
+    const hr = fresh('hr', 'heartRate', 5000) ?? fresh('ftms', 'heartRate', 5000);
+    if (power && (power.value === 0 || sim)) this.waitForStop = false;
+    const sawCadence = sim || ['csc', 'pm', 'ftms'].some(kind => !!this.sources.get(kind)?.cadence);
+    return { power: this.waitForStop ? null : power, cadence, hr, sawCadence };
+  }
+}
+
+/** 只有当前会话、当前指令的回执能改变仪表。重复下发同一已确认目标时保留已知值。 */
+export class TrainerFeedback {
+  pending = null;
+  confirmed = null;
+  failed = false;
+
+  reset() {
+    this.pending = null;
+    this.confirmed = null;
+    this.failed = false;
+  }
+
+  async send(key, command, current) {
+    const token = this.pending = { key };
+    const active = () => this.pending === token && current();
+    if (key !== this.confirmed?.key) this.confirmed = null;
+    this.failed = false;
+    let response;
+    try { response = await command(active); }
+    catch { response = null; }
+    const valid = active();
+    if (this.pending === token) this.pending = null;
+    if (!valid) return null;
+    this.failed = !response?.ok;
+    this.confirmed = this.failed ? null : { key, ...response.setting };
+    return response ?? { ok: false };
+  }
+}
+
 export const bluetoothAvailable = () => typeof navigator !== 'undefined' && !!navigator.bluetooth;
 export const rememberedBluetoothAvailable = () => typeof navigator !== 'undefined' && typeof navigator.bluetooth?.getDevices === 'function';
 
@@ -63,16 +138,22 @@ export async function releaseTrainerLoad(trainer, crr, isCurrent) {
   const watts = clampTargetPower(0, trainer.powerRange);
   const commands = [];
   if (trainer.features?.simulation !== false) {
-    commands.push({ setting: { grade: 0 }, send: () => trainer.setSimulation({ grade: 0, crr, cw: 0.51 }) });
+    commands.push({ setting: { grade: 0 }, send: () => trainer.setSimulation({ grade: 0, crr, cw: 0.51 }, isCurrent) });
   }
   if (trainer.features?.powerTarget !== false) {
-    commands.push({ setting: { watts }, send: () => trainer.setTargetPower(watts) });
+    commands.push({ setting: { watts }, send: () => trainer.setTargetPower(watts, isCurrent) });
+  }
+  // 没有设备上报的阻力范围时，不能假定 0 档就是最低挡。
+  if (trainer.features?.resistanceTarget && trainer.resistanceRange?.max > trainer.resistanceRange?.min) {
+    const level = percentToResistanceLevel(0, trainer.resistanceRange);
+    commands.push({ setting: { level }, send: () => trainer.setTargetResistance(level, isCurrent) });
   }
   for (let attempt = 0; attempt < 2 && commands.length; attempt++) {
     for (const command of [...commands]) {
       if (!isCurrent() || trainer.state !== 'connected') return null;
       let result;
       try { result = await command.send(); } catch { /* A failed write may be retried. */ }
+      if (!isCurrent() || trainer.state !== 'connected') return null;
       if (result?.ok) return command.setting;
       if (result?.result === 0x02) commands.splice(commands.indexOf(command), 1);
     }
@@ -220,7 +301,7 @@ export class FtmsTrainer extends Device {
     bikeData.addEventListener('characteristicvaluechanged', (e) => {
       try {
         const d = parseIndoorBikeData(e.target.value);
-        if (d.power != null || d.cadence != null || d.speedKmh != null) this.emit('data', d);
+        if (d.power != null || d.cadence != null || d.speedKmh != null || d.heartRate != null) this.emit('data', d);
       } catch (err) {
         this.log('err', t`解析骑行数据失败：${err.message}`);
       }
@@ -249,14 +330,16 @@ export class FtmsTrainer extends Device {
   }
 
   /** 串行写控制点（排队）；控制权丢失时重新请求控制并重发一次原指令 */
-  command(bytes) {
+  command(bytes, isCurrent = () => true) {
+    const session = this._ac;
+    const active = () => session === this._ac && !session?.signal.aborted && isCurrent();
     const run = async () => {
-      if (!this.cp || this.state === 'disconnected') return null;
+      if (!this.cp || this.state === 'disconnected' || !active()) return null;
       const res = await this.send(bytes);
-      if (res && res.result === 0x05 && bytes[0] !== OP.REQUEST_CONTROL) {
+      if (res && res.result === 0x05 && bytes[0] !== OP.REQUEST_CONTROL && active()) {
         this.log('info', t`控制权丢失，重新请求`);
         const ctl = await this.send(encodeRequestControl());
-        if (ctl?.ok) return this.send(bytes);
+        if (ctl?.ok && active()) return this.send(bytes);
       }
       return res;
     };
@@ -302,19 +385,19 @@ export class FtmsTrainer extends Device {
     return false;
   }
 
-  setSimulation(params) {
+  setSimulation(params, isCurrent) {
     if (this.features && !this.features.simulation) return Promise.resolve(null);
-    return this.command(encodeSimulation(params));
+    return this.command(encodeSimulation(params), isCurrent);
   }
-  setTargetPower(watts) {
+  setTargetPower(watts, isCurrent) {
     if (this.features && !this.features.powerTarget) return Promise.resolve(null);
     const clamped = clampTargetPower(watts, this.powerRange);
-    return this.command(encodeTargetPower(clamped));
+    return this.command(encodeTargetPower(clamped), isCurrent).then((res) => res?.ok ? { ...res, setting: { watts: clamped } } : res);
   }
-  setTargetResistance(level) {
+  setTargetResistance(level, isCurrent) {
     if (this.features && !this.features.resistanceTarget) return Promise.resolve(null);
     const clamped = clampTargetResistance(level, this.resistanceRange);
-    return this.command(encodeTargetResistance(clamped));
+    return this.command(encodeTargetResistance(clamped), isCurrent).then((res) => res?.ok ? { ...res, setting: { level: clamped } } : res);
   }
   startSpinDown() {
     return this.command(encodeSpinDownStart());
@@ -789,7 +872,7 @@ export class SimulatedTrainer extends Device {
     this.kind = 'sim';
     this.name = t`键盘模拟器`;
     this.state = 'disconnected';
-    this.targetWatts = 200;
+    this.targetWatts = 0;
     this.grade = 0;
     this.resistanceLevel = 0;
     this.speedKmh = 0;
@@ -813,11 +896,16 @@ export class SimulatedTrainer extends Device {
     this.log('tx', t`坡度模拟  ${hex(encodeSimulation(params))}`);
     return Promise.resolve({ ok: true });
   }
-  setTargetPower(watts) { this.targetWatts = watts; this.log('tx', t`目标功率  ${hex(encodeTargetPower(watts))}`); return Promise.resolve({ ok: true }); }
+  setTargetPower(watts) {
+    // 停踩时仍可模拟下发 ERG，直到用户重新踩踏才恢复输出。
+    if (this.targetWatts > 0) this.targetWatts = watts;
+    this.log('tx', t`目标功率  ${hex(encodeTargetPower(watts))}`);
+    return Promise.resolve({ ok: true, setting: { watts } });
+  }
   setTargetResistance(level) {
     this.resistanceLevel = clampTargetResistance(level, null);
     this.log('tx', t`目标阻力  ${hex(encodeTargetResistance(this.resistanceLevel))}`);
-    return Promise.resolve({ ok: true });
+    return Promise.resolve({ ok: true, setting: { level: this.resistanceLevel } });
   }
   startSpinDown() {
     this.log('tx', t`Spindown 校准  ${hex(encodeSpinDownStart())}`);

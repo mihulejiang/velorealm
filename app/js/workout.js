@@ -236,12 +236,21 @@ export function parseZwo(xml) {
   const pct = (v) => Math.round(Number(v) * 1000) / 10;
   for (const m of body.matchAll(/<(SteadyState|SolidState|Warmup|Cooldown|Ramp|IntervalsT|FreeRide|MaxEffort)\b([^>]*?)(?:\/>|>([\s\S]*?)<\/\1>)/gi)) {
     const tag = m[1].toLowerCase(), a = attrs(m[2]), inner = m[3] || '';
+    const invalid = () => {
+      const line = xml.slice(0, xml.indexOf(body) + m.index).split('\n').length;
+      throw new Error(t`第 ${line} 行：${m[1]} 的时长或功率无效`);
+    };
+    if (tag !== 'intervalst' && !(Number.isFinite(+a.duration) && +a.duration > 0)) invalid();
+    const powers = tag === 'intervalst' ? [a.onpower, a.offpower]
+      : tag === 'freeride' || tag === 'maxeffort' ? []
+      : tag === 'steadystate' || tag === 'solidstate' ? [a.power] : [a.powerlow, a.powerhigh];
+    if (powers.some((v) => !v?.trim() || !Number.isFinite(+v) || +v < 0 || +v > 4)) invalid();
     const cues = parseZwoTextEvents(inner);
     const dur = Math.round(Number(a.duration));
     if (tag === 'intervalst') {
       const reps = Math.max(1, Math.round(Number(a.repeat) || 1));
       const onDur = Math.round(+a.onduration), offDur = Math.round(+a.offduration);
-      const startIdx = steps.length;
+      if (!Number.isFinite(reps) || !Number.isFinite(onDur + offDur) || onDur <= 0 || offDur < 0) invalid();
       const spans = [];
       let cursor = 0;
       for (let k = 0; k < reps; k++) {
@@ -258,7 +267,6 @@ export function parseZwo(xml) {
           (steps[target.idx].cues ||= []).push({ offset: Math.max(0, c.offset - target.start), text: c.text, duration: c.duration });
         }
       }
-      void startIdx;
     } else if (tag === 'freeride' || tag === 'maxeffort') {
       steps.push({ dur, label: tag === 'maxeffort' ? t`全力` : t`自由骑`, intensity: 'active', kind: 'free', unit: null, a: null, b: null, cad: zwoCadence(a), ...(cues.length ? { cues } : {}) });
     } else if (tag === 'steadystate' || tag === 'solidstate') {
@@ -279,7 +287,18 @@ export function parseErgMrc(text, { ext = '' } = {}) {
   if (data == null) throw new Error(t`不是有效的 ERG / MRC 文件：找不到 [COURSE DATA]`);
   const unit = /PERCENT/i.test(head) || /mrc$/i.test(ext) ? 'pct' : 'w';
   const field = (k) => new RegExp(`^\\s*${k}\\s*=\\s*(.+)$`, 'im').exec(head)?.[1]?.trim() ?? '';
-  const pts = data.split(/\r?\n/).map((l) => l.trim().split(/\s+/).map(Number)).filter((p) => p.length >= 2 && p.every(Number.isFinite));
+  const firstLine = text.slice(0, text.search(/\[COURSE DATA\]/i)).split('\n').length;
+  const pts = [];
+  data.split(/\r?\n/).forEach((raw, i) => {
+    const line = raw.trim();
+    if (!line || /^[#;]/.test(line)) return;
+    const [time, power] = line.split(/\s+/).map(Number);
+    if (!Number.isFinite(time) || !Number.isFinite(power) || time < (pts.at(-1)?.[0] ?? 0)
+      || power < 0 || power > (unit === 'w' ? 2500 : 400)) {
+      throw new Error(t`第 ${firstLine + i} 行：请检查分钟数和功率`);
+    }
+    pts.push([time, unit === 'w' ? Math.round(power) : power]);
+  });
   const steps = [];
   for (let i = 1; i < pts.length; i++) {
     const [t0, v0] = pts[i - 1], [t1, v1] = pts[i];
@@ -504,6 +523,50 @@ export function stepWatts(s, ftp, scale = 1) {
   const a = toWatts(s, s.a, ftp, scale), b = toWatts(s, s.b, ftp, scale);
   return s.kind === 'ramp' ? [a, b] : [Math.min(a, b), Math.max(a, b)];
 }
+/** 已执行部分以每秒记录的实际目标为准。中途换课时截去尚未骑到的步骤。 */
+export function resolveWorkoutPart(wk, samples, ftp, trim = false) {
+  if (!wk) return null;
+  const groups = new Map();
+  let last = -1;
+  for (const sample of samples || []) {
+    if (!Number.isInteger(sample.st)) continue;
+    const index = sample.st - (wk.offset || 0);
+    if (index < 0 || index >= wk.tl.steps.length) continue;
+    last = Math.max(last, index);
+    const group = groups.get(index) || { sec: 0, low: Infinity, high: -Infinity };
+    group.sec++;
+    if (Number.isFinite(sample.tw)) {
+      group.low = Math.min(group.low, sample.tw);
+      group.high = Math.max(group.high, sample.tw);
+    }
+    groups.set(index, group);
+  }
+  if (trim && last < 0) return null;
+  const steps = (trim ? wk.tl.steps.slice(0, last + 1) : wk.tl.steps).map((s, i) => {
+    const g = groups.get(i);
+    const recorded = g && Number.isFinite(g.low);
+    const watts = recorded
+      ? (s.kind === 'ramp' && s.a > s.b ? [g.high, g.low] : [g.low, g.high])
+      : stepWatts(s, ftp, wk.scale);
+    return { label: s.label, intensity: s.intensity, kind: s.kind,
+      dur: trim ? g?.sec || 0 : s.dur, plannedSec: Math.max(s.dur, wk.workout.steps[i].dur), watts };
+  });
+  return { id: wk.workout.id, name: wk.workout.name, scale: wk.varied ? null : wk.scale, steps };
+}
+
+export function combineWorkoutParts(parts) {
+  const used = parts.filter(Boolean);
+  if (used.length < 2) return used[0] || null;
+  return {
+    id: used.at(-1).id, name: used.map((part) => part.name).join(' → '), scale: null, mixed: true,
+    steps: used.flatMap((part) => part.steps.map((step) => ({ ...step, label: `${part.name} · ${step.label}` }))),
+  };
+}
+
+export function completedWorkout(wk) {
+  return !!wk?.done && !wk.skipped && !Object.values(wk.adjust || {}).some((sec) => sec < 0);
+}
+
 /** 步骤的 %FTP 起止值（预览条用）；自由骑为 null */
 export function stepPctRange(s, ftp) {
   if (s.kind === 'free') return null;
@@ -521,7 +584,9 @@ export function workoutAt(tl, sec, ftp, scale = 1) {
   const index = tl.steps.findIndex((s) => tt < s.end);
   const step = tl.steps[index];
   const watts = toWatts(step, stepValue(step, tt - step.start), ftp, scale);
-  const next = tl.steps.slice(index + 1).find((s) => s.dur > 0) || null;
+  let j = index + 1;
+  while (j < tl.steps.length && tl.steps[j].dur <= 0) j++;
+  const next = tl.steps[j] || null;
   return { done: false, index, step, next, watts, pct: watts == null ? null : (watts / ftp) * 100, stepLeft: step.end - tt, totalLeft: tl.total - tt };
 }
 
@@ -550,8 +615,25 @@ export function estimateWorkout(workout, ftp, scale = 1) {
 const clampBlockDur = (sec) => Math.max(5, Math.min(14400, Math.round(Number(sec) || 60)));
 const clampBlockPct = (v, unit = 'pct') => {
   const hi = unit === 'w' ? 2000 : 300;
-  return Math.max(10, Math.min(hi, Math.round((Number(v) || 60) * 10) / 10));
+  const precision = unit === 'w' ? 1 : 10;
+  return Math.max(10, Math.min(hi, Math.round((Number(v) || 60) * precision) / precision));
 };
+
+/** 按当前 FTP 等功率换算，拒绝超出编辑器上限的转换，避免静默截断。 */
+export function convertBlockUnit(block, unit, ftp) {
+  if (block.type === 'free' || (block.unit || 'pct') === unit) return block;
+  const next = { ...block, unit };
+  const keys = block.type === 'intervals' ? ['onPct', 'offPct'] : block.type === 'ramp' ? ['a', 'b'] : ['pct'];
+  for (const key of keys) {
+    const v = Number(block[key]);
+    const value = unit === 'w' ? Math.round(v * ftp / 100) : Math.round(v * 1000 / ftp) / 10;
+    if (!Number.isFinite(value) || clampBlockPct(value, unit) !== value) {
+      throw new Error(t`换算结果超出范围，请先调整功率（10–300% FTP 或 10–2000 W）`);
+    }
+    next[key] = value;
+  }
+  return next;
+}
 const parseCadValue = (raw) => {
   if (Array.isArray(raw) && raw.length >= 2) {
     const a = Math.round(Number(raw[0])), b = Math.round(Number(raw[1]));

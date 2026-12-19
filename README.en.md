@@ -6,11 +6,19 @@ Ride your favorite outdoor routes indoors. VeloRealm drives a Bluetooth FTMS sma
 
 > Status: pre-release. The author has verified it on their own trainer (confirmed 2026-12-14); other brands and firmware have not been tested one by one. If something misbehaves, please report it with the device log.
 
+## First ride
+
+Use the route name to choose a route or import a file. Pick a workout under Training, or ride freely. Connect a trainer under Devices and pedal to start. Without hardware, choose Try simulation. Power stays at 0 W until you press ↑ or choose Start simulation for 200 W.
+
+Press Space to pause or resume and L to mark a lap. The ride saves at the finish unless your workout needs more time. You can also end and save from the bottom bar. Done clears the current workout selection. Ride again keeps it.
+
+Rides that use simulated power are marked for local review and export. They are excluded from personal bests, ghost pacing, training totals, plan completion, FTP estimates, AI summaries and direct uploads. Older rides with no power source information keep their previous status.
+
 ## Features
 
 - **Devices**: FTMS trainers (grade simulation, ERG target power, fixed resistance, Spindown calibration), Bluetooth HR monitors, standalone power meters and cadence/speed sensors, all with automatic reconnect. No trainer? A keyboard-simulated one lets you try the whole flow.
 - **Routes**: MapLibre 3D terrain with satellite, terrain, and dark basemaps; three built-in Beijing routes; import your own GPX / TCX / FIT; reverse a route, ride loops for several laps, cache a route for offline use.
-- **Training**: a workout library with a text syntax and ZWO / ERG / MRC import, a weekly plan, FTP tests, and in-ride controls for intensity, extending, or skipping a step.
+- **Training**: a workout library with block and text editors and ZWO / ERG / MRC import, a weekly plan, FTP tests, and in-ride controls for intensity, extending, or skipping a step.
 - **Analysis**: NP / IF / TSS, full power curve, aerobic decoupling, W′bal, HR zones, per-step compliance, PB ghost and W/kg pacer.
 - **Your data**: FIT (with workout steps and laps) and TCX export, one-click upload to intervals.icu with your personal API key, a full JSON backup, and crash recovery. Strava and Garmin Connect still need a manual FIT upload.
 - **Language and units**: English or Chinese, metric or imperial, both under Settings.

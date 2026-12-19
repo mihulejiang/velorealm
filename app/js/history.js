@@ -21,7 +21,7 @@ export function historyRecord(ride, routeKey, routeName) {
     id: `${routeKey}|${startWall}`, routeId: routeKey, routeName, startWall,
     utcOffsetMinutes: -new Date(Date.parse(startWall) + wallElapsed * 1000).getTimezoneOffset(),
     elapsed: ride.elapsed, wallElapsed, moving: ride.moving, dist: ride.dist, avgPower: ride.avgPower, energyJ: ride.energyJ, gain,
-    routeCompleted, extended, routeElapsed,
+    routeCompleted, extended, routeElapsed, simulated: !!ride.simulated,
     rider: ride.rider, segments, samples: ride.samples,
     ...(ride.lapMarks?.length ? { lapMarks: ride.lapMarks } : {}),
   };
@@ -40,7 +40,7 @@ export async function readFinishedRecord(snap, readHistory, restoreLegacy) {
 
 /** 参与整条路线 PB 比较的完赛用时；提前结束或未记录过线时间的续骑记录返回 null */
 export function recordRouteElapsed(r) {
-  if (!r || r.partial) return null;
+  if (!r || r.partial || r.simulated) return null;
   if (Number.isFinite(r.routeElapsed)) return r.routeElapsed;
   if (r.extended) return null;
   return Number.isFinite(r.elapsed) ? r.elapsed : null;
@@ -52,6 +52,7 @@ export function bests(records) {
   let bestTime = Infinity;
   const seg = {};
   for (const r of records) {
+    if (r.simulated) continue;
     const rt = recordRouteElapsed(r);
     if (rt != null && rt < bestTime) { best = r; bestTime = rt; }
     for (const [id, t] of Object.entries(r.segments || {})) if (!(seg[id] <= t)) seg[id] = t;

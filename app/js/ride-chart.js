@@ -7,6 +7,7 @@ import { speedVal, speedUnit, fmtSpeed } from './units.js';
 const LANES = [
   { key: 'power', label: t`功率`, unit: 'W', color: '#5b9bff', smooth: 10 },
   { key: 'hr', label: t`心率`, unit: 'bpm', color: '#e24b4a', smooth: 3 },
+  { key: 'cadence', label: t`踏频`, unit: 'rpm', color: '#b783fa', smooth: 3 },
   { key: 'speed', label: t`速度`, color: '#378add', smooth: 3 }, // 单位与换算系数随公制/英制在绘制时确定
 ];
 
@@ -29,8 +30,9 @@ export function drawRideChart(canvas, samples, ftp, { wbal = null } = {}) {
     const unit = l.key === 'speed' ? speedUnit() : l.unit;
     const raw = samples.map((s) => (s[l.key] > 0 ? s[l.key] * scale : l.key === 'hr' ? null : 0));
     const v = smooth(raw, l.smooth);
-    const max = Math.max(0, ...v.filter((x) => x != null));
-    return { ...l, unit, v, max };
+    let max = 0, min = Infinity;
+    for (const x of v) if (x != null) { min = Math.min(min, x); max = Math.max(max, x); }
+    return { ...l, unit, v, max, min };
   }).filter((l) => l.max > 0);
   if (wbal) lanes.push({ key: 'wbal', label: 'W′bal', unit: 'kJ', color: '#ef9f27', v: wbal.series.map((j) => j / 1000), max: wbal.wPrimeJ / 1000, lo: Math.min(0, wbal.min / 1000) });
   const target = samples.some((s) => s.tw != null) ? samples.map((s) => s.tw ?? null) : null;
@@ -51,7 +53,7 @@ export function drawRideChart(canvas, samples, ftp, { wbal = null } = {}) {
     lanes.forEach((l, k) => {
       const top = pad.t + k * (laneH + gap), base = top + laneH;
       const hi = l.key === 'power' ? Math.max(l.max, ftp || 0) * 1.08 : l.max * 1.08;
-      const lo = l.key === 'power' ? 0 : l.lo ?? Math.min(...l.v.filter((x) => x != null)) * 0.92;
+      const lo = l.key === 'power' ? 0 : l.lo ?? l.min * 0.92;
       const Y = (x) => base - ((x - lo) / (hi - lo || 1)) * laneH;
       c.fillStyle = 'rgba(255,255,255,.03)'; c.fillRect(pad.l, top, W - pad.l - pad.r, laneH);
       if (l.key === 'power') {
@@ -80,7 +82,7 @@ export function drawRideChart(canvas, samples, ftp, { wbal = null } = {}) {
         l.v.forEach((x, i) => { if (x == null) { pen = false; return; } pen ? c.lineTo(X(i), Y(x)) : c.moveTo(X(i), Y(x)); pen = true; });
         c.stroke();
       }
-      const label = l.key === 'wbal' ? t`W′bal 最低 ${Math.min(...l.v).toFixed(1)} / ${l.max.toFixed(1)} kJ` : t`${l.label} 最高 ${Math.round(l.max)} ${l.unit}`;
+      const label = l.key === 'wbal' ? t`W′bal 最低 ${(wbal.min / 1000).toFixed(1)} / ${l.max.toFixed(1)} kJ` : t`${l.label} 最高 ${Math.round(l.max)} ${l.unit}`;
       c.fillStyle = 'rgba(35,35,32,.82)'; // 标签垫底，避免压在曲线上看不清
       c.fillRect(pad.l, top, c.measureText(label).width + 10, 16);
       c.fillStyle = 'rgba(208,206,198,.9)';
@@ -97,7 +99,7 @@ export function drawRideChart(canvas, samples, ftp, { wbal = null } = {}) {
       const s = samples[i];
       const tgt = s.tw != null ? t` (目标 ${s.tw})` : '';
       const wb = wbal ? ` · W′ ${(wbal.series[i] / 1000).toFixed(1)} kJ` : '';
-      const txt = `${Math.floor(s.t / 60)}:${String(s.t % 60).padStart(2, '0')}  ${Math.round(s.power || 0)} W${tgt}${s.hr ? ` · ${s.hr} bpm` : ''} · ${fmtSpeed((s.speed || 0) * 3.6)} ${speedUnit()}${wb}`;
+      const txt = `${Math.floor(s.t / 60)}:${String(s.t % 60).padStart(2, '0')}  ${Math.round(s.power || 0)} W${tgt}${s.hr ? ` · ${s.hr} bpm` : ''}${s.cadence ? ` · ${s.cadence} rpm` : ''} · ${fmtSpeed((s.speed || 0) * 3.6)} ${speedUnit()}${wb}`;
       const tw = c.measureText(txt).width + 10, tx = Math.min(Math.max(X(i) - tw / 2, 0), W - tw);
       c.fillStyle = 'rgba(17,19,17,.85)'; c.fillRect(tx, H - pad.b - 16, tw, 15);
       c.fillStyle = '#f1efe8'; c.fillText(txt, tx + 5, H - pad.b - 5);

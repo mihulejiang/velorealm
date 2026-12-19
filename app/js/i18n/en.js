@@ -4,4 +4,9 @@ import engine from './en-engine.js';
 import training from './en-training.js';
 import main from './en-main.js';
 
-export const EN = Object.freeze({ ...core, ...engine, ...training, ...main });
+import devices from './en-devices.js';
+import routes from './en-routes.js';
+import polishTraining from './en-polish-training.js';
+import ride from './en-ride.js';
+
+export const EN = Object.freeze({ ...core, ...engine, ...training, ...main, ...devices, ...routes, ...polishTraining, ...ride });

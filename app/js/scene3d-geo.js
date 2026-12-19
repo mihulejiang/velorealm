@@ -31,6 +31,28 @@ export function tileRange([w, s, e, n], z) {
 }
 export const tileCount = (r) => (r.x1 - r.x0 + 1) * (r.y1 - r.y0 + 1);
 
+/** 相邻近景块共享 z17 影像拼图和材质。只合并实际出现的地块范围，顺序仍从起点向前。 */
+export function terrainBatches(chunks, proj, size) {
+  const batches = new Map();
+  for (const { cx, cz, mesh } of chunks) {
+    const key = `${Math.floor(cx / 3)},${Math.floor(cz / 3)}`;
+    const [w, n] = proj.toLonLat(cx * size, cz * size);
+    const [e, s] = proj.toLonLat((cx + 1) * size, (cz + 1) * size);
+    const range = tileRange([w, s, e, n], 17);
+    const batch = batches.get(key);
+    if (!batch) batches.set(key, { range, meshes: [mesh] });
+    else {
+      const b = batch.range;
+      b.x0 = Math.min(b.x0, range.x0);
+      b.x1 = Math.max(b.x1, range.x1);
+      b.y0 = Math.min(b.y0, range.y0);
+      b.y1 = Math.max(b.y1, range.y1);
+      batch.meshes.push(mesh);
+    }
+  }
+  return [...batches.values()];
+}
+
 /** 在 maxTiles 预算内取最高缩放级别 */
 export function pickZoom(bbox, { maxZ, minZ = 8, maxTiles }) {
   for (let z = maxZ; z > minZ; z--) if (tileCount(tileRange(bbox, z)) <= maxTiles) return z;
@@ -166,6 +188,28 @@ export function chaikin(xs, zs, ds, rounds = 2) {
   return { x: X, z: Z, d: D };
 }
 
+/** 只延伸渲染用路床，骑手定位、里程和阻力仍取原始路线。 */
+export function extendRoadPath({ x, z, d }, length = 32) {
+  function end(i, step) {
+    let j = i + step;
+    const out = { x: [], z: [], d: [] };
+    // 平滑后相邻采样点可能重叠，取约 4 米的切向，避免起点小抖动放大。
+    while (j + step >= 0 && j + step < x.length && Math.hypot(x[i] - x[j], z[i] - z[j]) < 4) j += step;
+    const norm = Math.hypot(x[i] - x[j], z[i] - z[j]);
+    if (!norm) return out;
+    const n = Math.ceil(length / 2);
+    for (let k = 0; k < n; k++) {
+      const delta = (step > 0 ? n - k : k + 1) * length / n;
+      out.x.push(x[i] + (x[i] - x[j]) * delta / norm);
+      out.z.push(z[i] + (z[i] - z[j]) * delta / norm);
+      out.d.push(d[i] - step * delta);
+    }
+    return out;
+  }
+  const a = end(0, 1), b = end(x.length - 1, -1);
+  return { x: a.x.concat(x, b.x), z: a.z.concat(z, b.z), d: a.d.concat(d, b.d) };
+}
+
 /** 有序数组二分：返回 lo 使 arr[lo] <= v < arr[lo+1] */
 export function bisect(arr, v) {
   let lo = 0, hi = arr.length - 1;
@@ -288,6 +332,58 @@ export const ROAD_HALF_W = 3.5;
 export function blendGround(dem, roadH, distToRoad, blendW = null) {
   const w = blendW != null ? (1 - blendW) : smoothstep(ROAD_HALF_W + 1, 28, distToRoad);
   return roadH + (dem - roadH) * w;
+}
+
+// 把侧路铺在已经三角化的地面上。每个路段先裁到 4 m 网格，再沿与地形一致的对角线
+// 切开，保证任意内点都贴地。直接采样两条路缘会在中间穿过地形，露出锯齿状三角块。
+function clipRoad(poly, ax, az, offset) {
+  const out = [];
+  let p = poly.at(-1);
+  let a = ax * p[0] + az * p[1] - offset;
+  for (const q of poly) {
+    const b = ax * q[0] + az * q[1] - offset;
+    if (a * b < 0) {
+      const t = a / (a - b);
+      out.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]),
+        p[2] + t * (q[2] - p[2]), p[3] + t * (q[3] - p[3])]);
+    }
+    if (b >= 0) out.push(q);
+    a = b;
+    p = q;
+  }
+  return out;
+}
+
+export function drapeSideRoad(quad, step, heightAt, positions, uvs, indices) {
+  const xs = quad.map(p => p[0]), zs = quad.map(p => p[1]);
+  const xEnd = Math.max(...xs), zEnd = Math.max(...zs);
+  const x0 = Math.floor(Math.min(...xs) / step) * step, z0 = Math.floor(Math.min(...zs) / step) * step;
+  for (let x = x0; x < xEnd; x += step) {
+    let strip = clipRoad(quad, 1, 0, x);
+    if (strip.length < 3) continue;
+    strip = clipRoad(strip, -1, 0, -x - step);
+    if (strip.length < 3) continue;
+    for (let z = z0; z < zEnd; z += step) {
+      let cell = clipRoad(strip, 0, 1, z);
+      if (cell.length < 3) continue;
+      cell = clipRoad(cell, 0, -1, -z - step);
+      if (cell.length < 3) continue;
+      const a = heightAt(x, z), b = heightAt(x + step, z);
+      const c = heightAt(x, z + step), d = heightAt(x + step, z + step);
+      for (const sign of [-1, 1]) {
+        const tri = clipRoad(cell, sign, sign, sign * (x + z + step));
+        if (tri.length < 3) continue;
+        const start = positions.length / 3;
+        for (const [px, pz, u, v] of tri) {
+          const tx = (px - x) / step, tz = (pz - z) / step;
+          const h = sign < 0 ? a + tx * (b - a) + tz * (c - a) : d + (1 - tx) * (c - d) + (1 - tz) * (b - d);
+          positions.push(px, h + 0.004, pz);
+          uvs.push(u, v);
+        }
+        for (let k = 2; k < tri.length; k++) indices.push(start, start + k - 1, start + k);
+      }
+    }
+  }
 }
 
 /**
